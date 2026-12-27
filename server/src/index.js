@@ -1,61 +1,16 @@
 import { DurableObject } from "cloudflare:workers";
 import { LOADERS } from "./tarkov-data.js";
 
-const TARKOV_API = "https://api.tarkov.dev/graphql";
 const DATA_FRESH_MS = 60 * 60 * 1000; // refetch upstream at most hourly
 const UPSTREAM_RETRY_MS = 10 * 60 * 1000; // after a failed refresh, wait before trying upstream again
 // Bump when the converted data format changes, so cached copies are refetched right after a deploy.
-const DATA_VERSION = 7;
+const DATA_VERSION = 8;
 const PING_TTL_MS = 3 * 60 * 1000;
 const ROOM_RE = /^[A-Za-z0-9_-]{4,40}$/;
 const NAME_RE = /^[\p{L}\p{N} _.-]{1,24}$/u;
 
-// Everything the map draws, for every map, in one request. PvP data (gameMode: regular).
-const MAPS_QUERY = `{
-  maps(gameMode: regular) {
-    id name nameId normalizedName raidDuration players wiki
-    extracts {
-      id name faction
-      position { x y z } outline { x y z } top bottom
-      switches { id name }
-      transferItem { item { name shortName } count }
-    }
-    transits { id description conditions map { name normalizedName } position { x y z } outline { x y z } }
-    bosses {
-      boss { name normalizedName imagePortraitLink }
-      spawnChance spawnTime spawnTimeRandom spawnTrigger
-      spawnLocations { spawnKey name chance }
-      escorts { boss { name } amount { count chance } }
-    }
-    spawns { zoneName position { x y z } sides categories }
-    hazards { hazardType name position { x y z } outline { x y z } top bottom }
-    switches { id name switchType position { x y z } }
-    locks { lockType needsPower key { name shortName } position { x y z } }
-    btrStops { name x y z }
-  }
-}`;
-
-const ZONES = "zones { map { id } position { x y z } outline { x y z } top bottom }";
-const KEYS = "requiredKeys { name shortName }";
-const TASKS_QUERY = `{
-  tasks(gameMode: regular) {
-    id name wikiLink minPlayerLevel kappaRequired lightkeeperRequired
-    trader { name }
-    map { id }
-    objectives {
-      id type description optional maps { id }
-      ... on TaskObjectiveBasic { ${ZONES} ${KEYS} }
-      ... on TaskObjectiveMark { markerItem { shortName } ${ZONES} ${KEYS} }
-      ... on TaskObjectiveQuestItem { questItem { name } possibleLocations { map { id } positions { x y z } } ${ZONES} ${KEYS} }
-      ... on TaskObjectiveShoot { targetNames count ${ZONES} ${KEYS} }
-      ... on TaskObjectiveItem { count foundInRaid items { shortName } ${ZONES} ${KEYS} }
-      ... on TaskObjectiveUseItem { ${ZONES} ${KEYS} }
-      ... on TaskObjectiveExtract { exitName count ${KEYS} }
-    }
-  }
-}`;
-
-const DATASETS = { maps: MAPS_QUERY, tasks: TASKS_QUERY };
+// Which character a player is on. Each has its own quests; "season" also has its own map, quest and price data.
+const PLAYER_MODES = ["regular", "season", "pve"];
 
 // ---------- room codes: 8 random chars + 8-char HMAC tag, so only this server can mint them ----------
 
@@ -110,11 +65,11 @@ export default {
     const roomCode = parts[1] === "room" ? parts[2] : url.searchParams.get("room");
     const validRoom = roomCode && ROOM_RE.test(roomCode) && env.ROOM_KEY && (await verifyRoom(roomCode, env.ROOM_KEY));
 
-    // GET /api/data/:dataset?room=CODE — tarkov.dev data, cached in a Durable Object so an upstream outage doesn't break us.
+    // GET /api/data/:dataset?room=CODE[&mode=season] — tarkov.dev data, cached in a Durable Object so an upstream outage doesn't break us.
     if (parts[1] === "data" && LOADERS[parts[2]] && request.method === "GET") {
       if (!validRoom) return json({ error: "unknown room" }, 403);
       const stub = env.ROOMS.get(env.ROOMS.idFromName("__data_cache__"));
-      return stub.getDataset(parts[2]).then(
+      return stub.getDataset(parts[2], url.searchParams.get("mode") === "season" ? "season" : "regular").then(
         (body) => new Response(body, { headers: { "content-type": "application/json", "cache-control": "public, max-age=300" } }),
         (err) => json({ error: String(err.message || err) }, 503),
       );
@@ -178,6 +133,17 @@ export class RaidRoom extends DurableObject {
     return this.state.players[key];
   }
 
+  // Switches a player between their PvP, Season and PvE characters, keeping each one's quests separate.
+  setMode(player, mode) {
+    const from = player.mode ?? "regular";
+    if (!PLAYER_MODES.includes(mode) || mode === from) return;
+    const { [mode]: saved, ...others } = player.otherModes ?? {};
+    player.otherModes = { ...others, [from]: { quests: player.quests ?? [], questsEnded: player.questsEnded ?? [] } };
+    player.mode = mode;
+    player.quests = saved?.quests ?? [];
+    player.questsEnded = saved?.questsEnded ?? [];
+  }
+
   async commit() {
     const now = Date.now();
     this.state.pings = this.state.pings.filter((p) => now - p.ts < PING_TTL_MS);
@@ -196,6 +162,7 @@ export class RaidRoom extends DurableObject {
     const map = typeof ev.map === "string" ? ev.map.slice(0, 40) : null;
     const now = Date.now();
     player.companionSeen = now;
+    this.setMode(player, ev.mode);
 
     if (ev.type === "position") {
       const n = (v) => (Number.isFinite(v) ? Math.round(v * 100) / 100 : 0);
@@ -279,6 +246,12 @@ export class RaidRoom extends DurableObject {
         player.faction = m.faction;
         break;
       }
+      case "mode": {
+        const player = this.playerFor(m.name);
+        if (!player) return;
+        this.setMode(player, m.mode);
+        break;
+      }
       case "manualpos": {
         // "I'm here" from the map, for when the screenshot companion isn't running.
         const player = this.playerFor(m.name);
@@ -325,9 +298,10 @@ export class RaidRoom extends DurableObject {
 
   // ---------- tarkov.dev data cache (only used by the "__data_cache__" instance) ----------
 
-  // Freshness order: cached copy (< 1 h old) → tarkov.dev JSON API → tarkov.dev GraphQL API →
-  // older cached copy → daily snapshot committed to the GitHub repo. Any one of them is enough.
-  async getDataset(name) {
+  // Freshness order: cached copy (< 1 h old) → tarkov.dev JSON API → older cached copy →
+  // (season: the regular data) → weekly snapshot committed to the GitHub repo. Any one of them is enough.
+  async getDataset(dataset, mode) {
+    const name = mode === "regular" ? dataset : `${mode}:${dataset}`;
     const meta = (await this.ctx.storage.get(`data:v${DATA_VERSION}:${name}:meta`)) || null;
     if (meta && Date.now() - meta.fetchedAt < DATA_FRESH_MS) return this.readDataset(name, meta);
 
@@ -335,24 +309,19 @@ export class RaidRoom extends DurableObject {
     const lastFail = (await this.ctx.storage.get(`data:v${DATA_VERSION}:${name}:lastFail`)) || 0;
     const errors = [];
     if (Date.now() - lastFail > UPSTREAM_RETRY_MS) {
-      const sources = [
-        ["json.tarkov.dev", async () => JSON.stringify(await LOADERS[name]())],
-        ...(DATASETS[name] ? [["api.tarkov.dev", () => fetchTarkovDev(DATASETS[name])]] : []),
-      ];
-      for (const [label, load] of sources) {
-        try {
-          const body = await load();
-          await this.writeDataset(name, body);
-          await this.ctx.storage.delete(`data:v${DATA_VERSION}:${name}:lastFail`);
-          return body;
-        } catch (err) {
-          errors.push(`${label}: ${err.message || err}`);
-        }
+      try {
+        const body = JSON.stringify(await LOADERS[dataset](mode));
+        await this.writeDataset(name, body);
+        await this.ctx.storage.delete(`data:v${DATA_VERSION}:${name}:lastFail`);
+        return body;
+      } catch (err) {
+        errors.push(String(err.message || err));
       }
       await this.ctx.storage.put(`data:v${DATA_VERSION}:${name}:lastFail`, Date.now());
     }
 
     if (meta) return this.readDataset(name, meta); // stale beats nothing
+    if (mode !== "regular") return this.getDataset(dataset, "regular");
     if (this.env.GITHUB_REPO) {
       const res = await fetch(`https://raw.githubusercontent.com/${this.env.GITHUB_REPO}/main/data/${name}.json`);
       if (res.ok) {
@@ -381,17 +350,4 @@ export class RaidRoom extends DurableObject {
     const blob = new Blob(keys.map((k) => got.get(k)));
     return new Response(blob.stream().pipeThrough(new DecompressionStream("gzip"))).text();
   }
-}
-
-async function fetchTarkovDev(query) {
-  const res = await fetch(TARKOV_API, {
-    method: "POST",
-    headers: { "content-type": "application/json", "user-agent": "tarkov-squad-map (personal project)" },
-    body: JSON.stringify({ query }),
-  });
-  const text = await res.text();
-  if (!res.ok) throw new Error(`tarkov.dev HTTP ${res.status}: ${text.slice(0, 200)}`);
-  const parsed = JSON.parse(text);
-  if (!parsed.data) throw new Error(`tarkov.dev error: ${JSON.stringify(parsed.errors).slice(0, 300)}`);
-  return JSON.stringify(parsed.data);
 }

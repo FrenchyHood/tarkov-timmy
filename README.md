@@ -36,7 +36,8 @@ The overlay is a normal always-on-top window, not an injected one. It shows over
 - **Quests:** detected automatically from Tarkov's logs (accepted quests appear, finished ones drop off), or tick them by hand. Objectives show on the map in your color for everyone.
 - **Route tab:** a suggested order to visit your squad's quest objectives plus the best-value loot containers on the way, ending at your ticked extract. Straight lines between stops (there's no walkable-path data for Tarkov). Stops you've screenshotted near drop off.
 - **Follow me (◎):** keeps your pin centred at your zoom, also after a refresh. Panning pauses it.
-- **PMC / Scav** is detected automatically from the raid start (your PMC profile is learned from raids with a start countdown).
+- **PMC / Scav** is detected automatically: the log names both your selected character and the raid's profile.
+- **PvP / Season** switches automatically with the character you're playing (the app reads `Session mode` from the log), or by hand at the top. Each has its own quests, hideout levels, prices and spawns. Season adds UNTAR units as their own map layer.
 - **Stash helper** (Stash button): search any item for a verdict (Keep / Hold for later / Needed later but easy to replace / Valuable / Low value) with the reasons, best trader and flea price (and the item's flea level), plus a **Keep list** of everything your squad's active quests and next hideout upgrades need. Set hideout levels once in its Hideout tab. "Needed later" only means *hold* when a later quest needs it found in raid and it's worth ~40k+ (market price stands in for rarity, which Tarkov doesn't publish); anything you could buy then, or that's common, is fine to use or sell now.
 - **Stash scanner** (desktop app): out of raid, open your stash and press your Tarkov screenshot key. The app reads the item labels off the screenshot (OCR, tesseract.js), breaks ties by comparing tarkov.dev's official icons, detects the found-in-raid mark, and shows the stash outlined by verdict with a sell list. Pick **main guns** and their ammo, magazines and attachments (found via tarkov.dev's slot-compatibility data) are kept off the sell list. Runs locally; no memory reading.
 - **Overlay** (app): **F9** shows/hides it, **F10** switches between clicking the map and clicking through to the game. Drag it by its top bar and resize from any edge or the corner grip; size, position and opacity are remembered. It mirrors the main window's layers, floor, map and route settings. Hotkeys can be changed in Settings.
@@ -72,6 +73,8 @@ Workers free plan limits are 100k requests a day, and each WebSocket message cou
 ## Data and credits
 
 - Map art, calibration (`server/public/calibration.json`), extracts, bosses, quests and hazards: [tarkov.dev](https://tarkov.dev) ([MIT](https://github.com/the-hideout/tarkov-dev/blob/main/LICENSE)), PvP data.
+- After a game patch, run `node server/scripts/update-calibration.mjs` to pick up new map art, then look the maps over. Maps with no art yet (End of the Line, as of patch 1.4) get a plain grid from `GRID_MAPS` in that script.
+- Season-only extracts are recognised by their internal names (`_UN`, `_vent`), which is an inference: tarkov.dev doesn't mark them.
 - Screenshot and log parsing follows [TarkovMonitor](https://github.com/the-hideout/TarkovMonitor) (MIT).
 - Extract keys and gear limits (paracord, no backpack, ...) aren't in the API. The Extracts tab links each map's wiki.
 

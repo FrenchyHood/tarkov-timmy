@@ -10,7 +10,7 @@ const store = {
 };
 const PLAYER_COLORS = ["#ffd166", "#ef476f", "#06d6a0", "#4cc9f0", "#f78c6b", "#c77dff"];
 const FACTION_COLOR = { pmc: "var(--pmc)", scav: "var(--scav)", shared: "var(--shared)" };
-const HAZARD_LABEL = { minefield: "Minefield", sniper: "Sniper zone", radiation: "Radiation" };
+const HAZARD_LABEL = { minefield: "Minefield", sniper: "Sniper zone", radiation: "Radiation", hazard: "Hazard" };
 const PING_KINDS = {
   go: { label: "Go here", icon: "➜", color: "#5fd38a" },
   enemy: { label: "Enemy", icon: "✖", color: "#ff5a5a" },
@@ -27,7 +27,7 @@ const ALERTS = !desktop || desktop.role === "main";
 const FOLLOW_KEY = OVERLAY ? "follow:overlay" : "follow:main";
 // Map layers and whether they start switched on (the user's choices override these).
 const LAYER_DEFAULTS = {
-  labels: true, extracts: true, transits: true, bosses: true, hazards: true, quests: true, route: true,
+  labels: true, extracts: true, transits: true, bosses: true, untar: true, hazards: true, quests: true, route: true,
   spawns: false, locks: false, switches: false, btr: false, loot: false,
 };
 
@@ -48,6 +48,7 @@ const app = {
   maps: [],              // tarkov.dev maps
   tasks: [],             // tarkov.dev tasks
   calibration: {},
+  dataMode: store.get("dataMode", "regular"), // whose data is loaded: "regular" (also PvE) or "season"
   mapId: null,           // current tarkov.dev map id
   followMe: true,        // switch map automatically when my raid map changes
   lastMyMap: null,
@@ -71,6 +72,7 @@ const app = {
 const me = () => app.server?.players?.[app.name.toLowerCase()] ?? null;
 const currentMap = () => app.maps.find((m) => m.id === app.mapId) ?? null;
 const myFaction = () => me()?.faction ?? "pmc";
+const inSeason = () => app.dataMode === "season";
 function playerColor(key) {
   const keys = Object.keys(app.server?.players ?? {}).sort();
   const i = keys.indexOf(key);
@@ -166,6 +168,7 @@ const FALLBACK_MAPS = [
   ["Lighthouse", "Lighthouse", "lighthouse"], ["RezervBase", "Reserve", "reserve"], ["Sandbox", "Ground Zero", "ground-zero"],
   ["Sandbox_high", "Ground Zero 21+", "ground-zero-21"], ["Shoreline", "Shoreline", "shoreline"],
   ["TarkovStreets", "Streets of Tarkov", "streets-of-tarkov"], ["Woods", "Woods", "woods"],
+  ["Icebreaker", "Icebreaker", "icebreaker"], ["Terminal", "Terminal", "terminal"], ["End_of_line", "End of the Line", "end-of-the-line"],
 ].map(([nameId, name, normalizedName]) => ({ id: `fallback:${nameId}`, nameId, name, normalizedName }));
 
 function useMaps(maps) {
@@ -181,32 +184,46 @@ function useMaps(maps) {
 }
 
 async function loadData(attempt = 0) {
+  const mode = app.dataMode;
   if (!attempt) setStatus("Loading map data…");
   try {
     if (!Object.keys(app.calibration).length) app.calibration = await fetch("/calibration.json").then((r) => r.json());
     const maps = await fetchData("maps");
+    if (mode !== app.dataMode) return; // switched while loading; the newer load takes over
     useMaps(maps.maps);
     setStatus(null);
   } catch (err) {
     console.warn("map data:", err);
-    if (app.dead) return;
+    if (app.dead || mode !== app.dataMode) return;
     if (!app.maps.length && Object.keys(app.calibration).length) useMaps(FALLBACK_MAPS);
     setStatus(`<b>Extracts, bosses and quests are temporarily unavailable.</b><br><span class="muted">tarkov.dev isn't responding. Positions and pings still work. Retrying automatically…</span>`);
-    setTimeout(() => loadData(attempt + 1), Math.min(60000, 10000 * (attempt + 1)));
+    setTimeout(() => mode === app.dataMode && loadData(attempt + 1), Math.min(60000, 10000 * (attempt + 1)));
     return;
   }
   // Tasks are big and optional; load after the map is up.
-  fetchData("tasks").then((d) => { app.tasks = d.tasks || []; renderQuestsTab(); drawQuests(); }).catch(() => {
+  fetchData("tasks").then((d) => { if (mode !== app.dataMode) return; app.tasks = d.tasks || []; renderQuestsTab(); drawQuests(); }).catch(() => {
     $("#tab-quests").innerHTML = `<div class="hint">Couldn't load quest data from tarkov.dev right now.</div>`;
   });
 }
 
 async function fetchData(name) {
-  const res = await fetch(`/api/data/${name}?room=${encodeURIComponent(app.room)}`);
+  const res = await fetch(`/api/data/${name}?room=${encodeURIComponent(app.room)}${inSeason() ? "&mode=season" : ""}`);
   if (res.status === 403) { roomNotFound(); throw new Error("unknown room"); }
   const body = await res.json();
   if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
   return body;
+}
+
+// PvP and Season have different quests, prices and spawns, so load the set for the character I'm on.
+function syncDataMode() {
+  const mine = me();
+  const mode = mine?.mode === "season" ? "season" : "regular";
+  if (!mine || mode === app.dataMode) return;
+  app.dataMode = mode;
+  store.set("dataMode", mode);
+  Object.assign(stash, { data: null, loading: null, gunGear: null, hideout: store.get(hideoutKey(), {}) });
+  loadData();
+  if (!$("#stash").hidden) openStash();
 }
 
 function calibrationFor(map) {
@@ -252,6 +269,7 @@ function myMapNameId() {
 }
 
 function onServerState() {
+  syncDataMode();
   // Follow my raid onto its map (once the map list has loaded).
   const mapNameId = myMapNameId();
   if (mapNameId && mapNameId !== app.lastMyMap && app.maps.length) {
@@ -407,6 +425,9 @@ function wireUi() {
   for (const b of document.querySelectorAll("#faction-toggle button")) {
     b.onclick = () => send({ t: "faction", name: app.name, faction: b.dataset.faction });
   }
+  for (const b of document.querySelectorAll("#mode-toggle button")) {
+    b.onclick = () => send({ t: "mode", name: app.name, mode: b.dataset.mode });
+  }
   for (const b of document.querySelectorAll(".tabs button")) b.onclick = () => setTab(b.dataset.tab);
   setTab(app.tab);
   $("#share-btn").onclick = async () => {
@@ -482,6 +503,7 @@ function fillMapSelect() {
 
 function renderFaction() {
   for (const b of document.querySelectorAll("#faction-toggle button")) b.classList.toggle("active", b.dataset.faction === myFaction());
+  for (const b of document.querySelectorAll("#mode-toggle button")) b.classList.toggle("active", b.dataset.mode === app.dataMode);
 }
 
 // ---------- map setup ----------
@@ -553,6 +575,8 @@ function selectMap(id) {
     });
   } else if (cal.tilePath) {
     app.baseTiles = L.tileLayer(cal.tilePath, { tileSize: cal.tileSize ?? 256, bounds, maxNativeZoom: cal.maxZoom, maxZoom: 8 }).addTo(lm);
+  } else if (cal.grid) {
+    drawGrid(cal, lm);
   }
 
   // Floors
@@ -583,6 +607,7 @@ function selectMap(id) {
     "Extracts": app.layers.extracts,
     "Transits": app.layers.transits,
     "Bosses": app.layers.bosses,
+    ...(inSeason() ? { "UNTAR": app.layers.untar } : {}),
     "Danger zones": app.layers.hazards,
     "Quest objectives": app.layers.quests,
     "Suggested route": app.layers.route,
@@ -603,6 +628,15 @@ function selectMap(id) {
   drawPings();
   drawRoute();
   renderActiveTab();
+}
+
+// Stand-in for maps nobody has drawn yet: a grid in game metres, heavier every second line.
+function drawGrid(cal, lm) {
+  const [[xa, za], [xb, zb]] = cal.bounds;
+  const [x1, x2, z1, z2] = [Math.min(xa, xb), Math.max(xa, xb), Math.min(za, zb), Math.max(za, zb)];
+  const line = (a, b, n) => L.polyline([pos(a), pos(b)], { color: "#9aa0a6", weight: 1, opacity: n % 2 ? 0.15 : 0.35, interactive: false }).addTo(lm);
+  for (let n = Math.ceil(x1 / cal.grid); n * cal.grid <= x2; n++) line({ x: n * cal.grid, z: z1 }, { x: n * cal.grid, z: z2 }, n);
+  for (let n = Math.ceil(z1 / cal.grid); n * cal.grid <= z2; n++) line({ x: x1, z: n * cal.grid }, { x: x2, z: n * cal.grid }, n);
 }
 
 // Which floor a game position is on, using tarkov.dev's floor extents: a height range,
@@ -663,7 +697,7 @@ function outline(points, color, group, opts = {}) {
 }
 
 function drawStatic(map, cal) {
-  const { labels, transits, bosses, hazards, spawns, locks, switches, btr } = app.layers;
+  const { labels, transits, bosses, untar, hazards, spawns, locks, switches, btr } = app.layers;
 
   for (const label of cal.labels ?? []) {
     L.marker(pos({ x: label.position[0], z: label.position[1] }), {
@@ -699,6 +733,12 @@ function drawStatic(map, cal) {
     L.marker(pos(spot.at), { icon: pinIcon({ color: "var(--boss)", cls: "mk-boss", label }) })
       .bindPopup(spot.entries.map(({ b, loc }) => bossPopup(b, loc)).join('<hr class="pop-sep">'))
       .addTo(bosses);
+  }
+
+  for (const spot of bossSpots(map, "untar")) {
+    L.marker(pos(spot.at), { icon: pinIcon({ color: "var(--untar)", label: spot.entries[0].b.boss.name }) })
+      .bindPopup(spot.entries.map(({ b, loc }) => bossPopup(b, loc)).join('<hr class="pop-sep">') + `<div class="muted">Neutral to PMCs until you break their rules. Hostile to Scavs.</div>`)
+      .addTo(untar);
   }
 
   for (const s of map.spawns ?? []) {
@@ -756,9 +796,10 @@ const centroid = (ps) => ({ x: ps.reduce((s, p) => s + p.x, 0) / ps.length, y: p
 
 // Boss spawn spots: every boss spawn point on the map, clustered (within 30 m of a spot's centre) so bosses sharing an area get one
 // marker. Entries are sorted by spawn chance and listed once per boss.
-function bossSpots(map) {
+function bossSpots(map, kind) {
   const points = [];
-  for (const b of map.bosses ?? []) for (const loc of b.spawnLocations ?? []) for (const p of bossPoints(map, loc)) points.push({ b, loc, p });
+  const spread = (loc) => kind === "untar" && loc.positions?.length > 50; // "any scav spawn": nowhere in particular
+  for (const b of map.bosses ?? []) if (b.boss.kind === kind) for (const loc of b.spawnLocations ?? []) if (!spread(loc)) for (const p of bossPoints(map, loc)) points.push({ b, loc, p });
   const spots = clusterBy(points, (x) => x.p, 30, () => "", "center").map((group) => {
     const seen = new Map();
     for (const x of group) if (!seen.has(x.b.boss.name)) seen.set(x.b.boss.name, x);
@@ -800,9 +841,10 @@ function chosenExtracts() {
 }
 function extractRequirements(e) {
   const req = [];
-  if (e.transferItem) req.push(`Pay ${e.transferItem.count.toLocaleString()} ${e.transferItem.item.shortName ?? e.transferItem.item.name}`);
+  if (e.transferItem) req.push(e.transferItem.count > 1 ? `Pay ${e.transferItem.count.toLocaleString()} ${e.transferItem.item.shortName ?? e.transferItem.item.name}` : `Needs: ${e.transferItem.item.name}`);
   for (const s of e.switches ?? []) req.push(`Needs: ${s.name}`);
   if (e.faction === "shared") req.push("PMC & Scav");
+  if (e.season) req.push(inSeason() ? "Season" : "Probably Season only");
   return req;
 }
 
@@ -849,6 +891,8 @@ function renderExtractsTab() {
   const transits = map.transits ?? [];
   el.innerHTML = `
     <div class="hint">In raid, double-tap <b>O</b> to see your extracts, then tick them here so the whole squad sees them.</div>
+    ${calibrationFor(map)?.grid ? `<div class="hint warn">Nobody has drawn a map of ${esc(map.name)} yet, so this is a plain ${calibrationFor(map).grid} m grid. Positions, extracts and pings are still in the right places.</div>` : ""}
+    ${inSeason() && map.bosses?.some((b) => b.boss.kind === "untar") ? `<div class="hint warn"><b>Season rules:</b> some extracts are closed to enemies of UNTAR, open late, or need you to be solo or have certain gear or skills. Trust the in-game list.</div>` : ""}
     <div class="section-title">${myFaction() === "scav" ? "Scav" : "PMC"} extracts · ${esc(map.name)}</div>
     ${list.map((e) => `
       <label class="row ${chosen.size && !chosen.has(e.id) ? "dim" : ""}" data-extract="${esc(e.id)}">
@@ -883,21 +927,32 @@ function renderBossesTab() {
   const el = $("#tab-bosses");
   const map = currentMap();
   if (!map) { el.innerHTML = ""; return; }
-  const bosses = [...(map.bosses ?? [])].sort((a, b) => b.spawnChance - a.spawnChance);
+  // Real bosses first, then UNTAR, then event visitors like Santa.
+  const rank = { untar: 1, event: 2 };
+  // Several groups of the same enemy (e.g. four UNTAR patrols) share a row.
+  const groups = new Map();
+  for (const b of map.bosses ?? []) {
+    const key = `${b.boss.name}|${b.spawnChance}|${b.spawnTrigger ?? ""}`;
+    const g = groups.get(key);
+    groups.set(key, g ? { ...g, count: g.count + 1, spawnLocations: [...g.spawnLocations, ...(b.spawnLocations ?? [])] } : { ...b, count: 1, spawnLocations: b.spawnLocations ?? [] });
+  }
+  const places = (b) => b.count === 1 ? b.spawnLocations.map((l) => `${esc(l.name)} ${Math.round(l.chance * 100)}%`).join(" · ")
+    : `${b.count} groups: ${esc([...new Set(b.spawnLocations.map((l) => l.name))].join(" · "))}`;
+  const bosses = [...groups.values()].sort((a, b) => (rank[a.boss.kind] ?? 0) - (rank[b.boss.kind] ?? 0) || b.spawnChance - a.spawnChance);
   const hazards = map.hazards ?? [];
   el.innerHTML = `
     <div class="section-title">Bosses & special spawns · ${esc(map.name)}</div>
     ${bosses.map((b, i) => `
       <div class="row" data-boss="${i}">
-        <span class="dot" style="background:var(--boss);border-radius:2px"></span>
-        <span class="main"><div class="title">${esc(b.boss.name)} <span class="pct" style="float:right">${Math.round(b.spawnChance * 100)}%</span></div>
-          <div class="sub">${(b.spawnLocations ?? []).map((l) => `${esc(l.name)} ${Math.round(l.chance * 100)}%`).join(" · ") || "Location varies"}</div>
+        <span class="dot" style="background:var(${b.boss.kind ? "--untar" : "--boss"});border-radius:2px"></span>
+        <span class="main"><div class="title">${esc(b.boss.name)}${b.boss.kind === "untar" ? ` <span class="tag">Neutral to PMCs</span>` : b.boss.kind === "event" ? ` <span class="tag">Event</span>` : ""} <span class="pct" style="float:right">${Math.round(b.spawnChance * 100)}%</span></div>
+          <div class="sub">${places(b) || "Location varies"}</div>
           ${b.spawnTrigger ? `<div class="sub">Trigger: ${esc(b.spawnTrigger)}</div>` : ""}</span>
       </div>`).join("") || `<div class="muted">No bosses on this map.</div>`}
     ${hazards.length ? `<div class="section-title">Danger zones</div>` + hazards.map((h, i) => `
       <div class="row" data-hazard="${i}"><span class="dot" style="background:var(--hazard)"></span>
         <span class="main"><div class="title">${esc(HAZARD_LABEL[h.hazardType] ?? h.hazardType)}</div><div class="sub">${esc(h.name ?? "")}</div></span></div>`).join("") : ""}
-    <p class="muted" style="font-size:12px">Spawn chances are tarkov.dev's current PvP values. ${map.players ? `Players: ${esc(map.players)}.` : ""}</p>
+    <p class="muted" style="font-size:12px">Spawn chances are tarkov.dev's current ${inSeason() ? "PvP Season" : "PvP"} values. ${map.players ? `Players: ${esc(map.players)}.` : ""}</p>
   `;
   for (const row of el.querySelectorAll("[data-boss]")) {
     row.onclick = () => {
@@ -1277,7 +1332,7 @@ function renderSquadTab() {
       const mapName = app.maps.find((m) => m.nameId === (p.raid?.map ?? p.pos?.map))?.name;
       const raid = p.raid && p.raid.state !== "ended" ? `${p.raid.state === "started" ? "In raid" : "Loading"}${mapName ? ` · ${esc(mapName)}` : ""}` : "In menus";
       return `<div class="row" data-player="${esc(k)}"><span class="dot" style="background:${playerColor(k)}"></span>
-        <span class="main"><div class="title">${esc(p.name)}${k === app.name.toLowerCase() ? " (you)" : ""} <span class="tag">${p.faction === "scav" ? "Scav" : "PMC"}</span></div>
+        <span class="main"><div class="title">${esc(p.name)}${k === app.name.toLowerCase() ? " (you)" : ""} <span class="tag">${p.faction === "scav" ? "Scav" : "PMC"}</span>${p.mode === "season" ? ` <span class="tag">Season</span>` : p.mode === "pve" ? ` <span class="tag">PvE</span>` : ""}</div>
           <div class="sub">${raid}</div>
           <div class="sub">${p.pos ? `Position ${ago(serverNow() - p.pos.ts)} (${p.pos.source})` : "No position yet"} · ${companion ? "Timmy app connected" : "Timmy app offline"}</div></span>
         ${k === app.name.toLowerCase() ? "" : `<button class="btn small remove-player" data-remove="${esc(k)}" title="Remove from the squad list">Remove</button>`}</div>`;
@@ -1334,8 +1389,9 @@ const VALUABLE_PER_SLOT = 40000;
 // find). An item needed found-in-raid later is worth holding only if it's at least this valuable.
 const RARE_PRICE = 40000;
 const JUNK_PER_SLOT = 5000;
+const hideoutKey = () => (inSeason() ? "hideoutLevels:season" : "hideoutLevels"); // each character has its own hideout
 const stash = {
-  data: null, loading: null, tab: desktop ? "scan" : "check", query: "", squad: store.get("stashSquad", true), hideout: store.get("hideoutLevels", {}),
+  data: null, loading: null, tab: desktop ? "scan" : "check", query: "", squad: store.get("stashSquad", true), hideout: store.get(hideoutKey(), {}),
   scan: null, scanning: false, selected: null, fixes: store.get("scanFixes", {}), // stash scanner (desktop app only)
   guns: store.get("mainGuns", []), gunGear: null, // "main guns": their ammo and attachments are kept, not sold
 };
@@ -1391,7 +1447,9 @@ const rub = (n) => (n == null ? "–" : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M ₽
 
 async function loadStashData() {
   if (stash.data) return stash.data;
+  const mode = app.dataMode;
   stash.loading ??= fetchData("items").then((d) => {
+    if (mode !== app.dataMode) return loadStashData(); // switched character while loading
     d.byId = new Map(d.items.map((i) => [i.id, i]));
     return (stash.data = d);
   });
@@ -1755,7 +1813,7 @@ function renderHideoutLevels() {
         `<option value="${n}" ${n === cur ? "selected" : ""}>${n === 0 ? "Not built" : `Level ${n}`}${n === max ? " (max)" : ""}</option>`).join("")}</select></label>`;
     }).join("")}</div>`;
   for (const sel of document.querySelectorAll("[data-station]")) {
-    sel.onchange = () => { stash.hideout[sel.dataset.station] = Number(sel.value); store.set("hideoutLevels", stash.hideout); };
+    sel.onchange = () => { stash.hideout[sel.dataset.station] = Number(sel.value); store.set(hideoutKey(), stash.hideout); };
   }
 }
 

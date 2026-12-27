@@ -1,4 +1,7 @@
-- **Scrolled stash fixed.** When you scrolled down, the scanner could lock onto the edges of big items (armour, backpacks) instead of the grid and read every label from the wrong spot, so the scan was quietly dropped. It now test-reads a few positions and uses the one that reads real item names. Scrolled screenshots went from ~8 to 35-52 confident items in testing.
-- **Labels split in two are joined again** (e.g. `MCX` + `8"` → MCX 8" handguard).
-- **Cut-off names are recognised:** Tarkov shortens long labels to fit, and icon art sometimes sticks to a label; both now match.
-- Less clutter from icon art misread as text, and a notification if the stash was visible but couldn't be read (instead of silently doing nothing).
+Updated for **patch 1.4 (Season 2: UNTAR Control)**.
+
+- **PvP and Season are told apart automatically.** Timmy reads which character you're on from the game's log and switches the map to match. Each character keeps its own quests, so your Season quests no longer mix with your regular ones.
+- **End of the Line** is recognised, so the map switches when you load in.
+- **PMC or Scav detection is more reliable**, especially when you join a friend's raid.
+
+The website got its own update: End of the Line, UNTAR patrols, Season extracts and prices, the redrawn Icebreaker, and the Night Factory and Ground Zero 21+ extracts that had gone missing.

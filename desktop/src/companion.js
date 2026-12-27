@@ -19,7 +19,14 @@ const SCENE_TO_MAP = {
   sandbox_start_preset: "Sandbox",
   sandbox_high_preset: "Sandbox_high",
   shopping_mall: "Interchange",
+  end_of_line_preset: "End_of_line",
 };
+
+// Which character this is: PvP, PvP Season and PvE each have their own quests and stash.
+const MODE_RE = /Session mode: ?(\w+)/;
+const modeName = (raw) => (/season|szn/i.test(raw) ? "season" : /pve/i.test(raw) ? "pve" : "regular");
+// The character picked in the menus is always the PMC, even when the raid is then played as a Scav.
+const SELECTED_RE = /(?:Select(?:ed)?Profile|PrepareSelectedProfileLocally|CompleteSelectedProfile) ProfileId:(\w+)/;
 
 function parseScreenshot(filename) {
   const m = SCREENSHOT_RE.exec(filename);
@@ -110,7 +117,10 @@ class QuestParser {
   }
 
   start(line) {
-    if (line.includes("Got notification | ChatMessageReceived")) this.buf = [];
+    if (line.includes("Got notification | ChatMessageReceived")) {
+      this.buf = [];
+      this.time = lineTime(line);
+    }
     return null;
   }
 
@@ -127,12 +137,12 @@ class QuestParser {
     this.buf = null;
     const status = QUEST_STATUS[msg?.type];
     const id = String(msg?.templateId ?? "").split(" ")[0];
-    return status && QUEST_ID_RE.test(id) ? { id, status } : null;
+    return status && QUEST_ID_RE.test(id) ? { id, status, time: this.time } : null;
   }
 }
 
-// Replays every Tarkov log session on disk (oldest first) to work out which quests are active.
-function readQuestHistory(logsDir) {
+// Replays every Tarkov log session on disk (oldest first) to work out which of this character's quests are active.
+function readQuestHistory(logsDir, mode = "regular") {
   const active = new Set();
   const ended = new Set();
   let sessions = [];
@@ -144,21 +154,26 @@ function readQuestHistory(logsDir) {
   for (const session of sessions) {
     let files = [];
     try {
-      files = fs.readdirSync(path.join(logsDir, session)).filter((f) => f.includes("push-notifications") && f.endsWith(".log")).sort();
+      files = fs.readdirSync(path.join(logsDir, session)).filter((f) => f.endsWith(".log")).sort();
     } catch {
       continue;
     }
-    for (const f of files) {
-      let text;
+    const read = (f) => {
       try {
-        text = fs.readFileSync(path.join(logsDir, session, f), "utf8");
+        return fs.readFileSync(path.join(logsDir, session, f), "utf8").split("\n");
       } catch {
-        continue;
+        return [];
       }
+    };
+    // When this session switched characters: [time, mode], oldest first.
+    const modes = files.filter((f) => f.includes("application")).flatMap(read)
+      .flatMap((line) => { const m = MODE_RE.exec(line); return m ? [[lineTime(line), modeName(m[1])]] : []; });
+    const modeAt = (time) => (modes.findLast(([t]) => t <= time) ?? modes[0])?.[1] ?? "regular";
+    for (const f of files.filter((f) => f.includes("push-notifications"))) {
       const parser = new QuestParser();
-      for (const line of [...text.split("\n"), "0000-00-00 00:00:00"]) {
+      for (const line of [...read(f), "0000-00-00 00:00:00"]) {
         const ev = parser.feed(line);
-        if (!ev) continue;
+        if (!ev || modeAt(ev.time) !== mode) continue;
         if (ev.status === "started") {
           active.add(ev.id);
           ended.delete(ev.id);
@@ -216,6 +231,8 @@ class LogTailer {
     this.files = new Map(); // path -> { offset, partial }
     this.map = null;
     this.raidState = null;
+    this.mode = null;
+    this.selectedProfile = null;
   }
 
   scan() {
@@ -274,6 +291,16 @@ class LogTailer {
   }
 
   handle(line) {
+    const mode = MODE_RE.exec(line);
+    if (mode) {
+      const name = modeName(mode[1]);
+      if (name === this.mode) return null;
+      this.mode = name;
+      this.pmcProfile = null; // another character, another PMC
+      return { type: "mode", mode: name };
+    }
+    const selected = SELECTED_RE.exec(line);
+    if (selected) this.selectedProfile = selected[1];
     if (line.includes("TRACE-NetworkGameCreate profileStatus")) {
       this.raidProfile = PROFILE_RE.exec(line)?.[1] ?? null;
       const m = LOCATION_RE.exec(line);
@@ -299,10 +326,12 @@ class LogTailer {
     return null;
   }
 
-  // PMC or Scav? Your PMC and Scav are separate profiles, so once we know the PMC's profile id the raid's
-  // profile answers it. We learn that id from any raid with a start countdown (only PMC raids have one;
-  // joining a friend's raid can skip it). Until then, the countdown itself is the best guess.
+  // PMC or Scav? Your PMC and Scav are separate profiles, and the log names both the selected character (the
+  // PMC) and the raid's profile, so comparing them answers it. If the selected one is missing, fall back to a
+  // PMC id learned from any raid with a start countdown (only PMC raids have one; joining a friend's raid can
+  // skip it), and failing that to the countdown itself.
   raidFaction(countdown) {
+    if (this.selectedProfile && this.raidProfile) return this.raidProfile === this.selectedProfile ? "pmc" : "scav";
     if (countdown > 3000 && this.raidProfile) this.pmcProfile = this.raidProfile;
     if (this.pmcProfile && this.raidProfile) return this.raidProfile === this.pmcProfile ? "pmc" : "scav";
     return countdown > 3000 ? "pmc" : "scav";
@@ -344,9 +373,9 @@ class Companion extends EventEmitter {
 
     if (logsDir) {
       this.tailer = new LogTailer(logsDir);
-      this.tailer.pmcProfile = findPmcProfile(logsDir);
       this.tailer.scan();
       this.tailer.poll(); // catch up silently
+      this.tailer.pmcProfile ??= findPmcProfile(logsDir);
       const running = await gameRunning();
       if (running === false) {
         // The log can end mid-raid if the game was closed; don't report a stale raid or map.
@@ -358,9 +387,7 @@ class Companion extends EventEmitter {
         this.send({ type: "raid", state: this.tailer.raidState, map: this.tailer.map });
       }
       // Rebuild active quests from every log on disk, then keep them in sync live (see tick).
-      const history = readQuestHistory(logsDir);
-      this.setStatus({ questsDetected: history.active.size });
-      this.send({ type: "quests", active: [...history.active], ended: [...history.ended] });
+      this.sendQuestHistory();
     }
     this.send({ type: "heartbeat" });
 
@@ -376,6 +403,12 @@ class Companion extends EventEmitter {
     this.timers.push(setInterval(() => this.send({ type: "heartbeat" }), 60000));
   }
 
+  sendQuestHistory() {
+    const history = readQuestHistory(this.status.logsDir, this.tailer.mode ?? "regular");
+    this.setStatus({ questsDetected: history.active.size });
+    this.send({ type: "quests", active: [...history.active], ended: [...history.ended] });
+  }
+
   stop() {
     this.timers.forEach(clearInterval);
     this.timers = [];
@@ -386,6 +419,11 @@ class Companion extends EventEmitter {
   tick() {
     if (this.tailer) {
       for (const ev of this.tailer.poll()) {
+        if (ev.type === "mode") {
+          this.setStatus({ mode: ev.mode });
+          this.sendQuestHistory(); // every event carries the mode, so this also switches the room
+          continue;
+        }
         if (ev.type === "quest") {
           const started = ev.status === "started";
           this.send({ type: "quests", active: started ? [ev.id] : [], ended: started ? [] : [ev.id] });
@@ -443,7 +481,9 @@ class Companion extends EventEmitter {
   }
 
   async send(event) {
-    const body = JSON.stringify({ name: this.settings.name, ...event });
+    // Heartbeats leave the mode out, so switching by hand on the page sticks until the game says otherwise.
+    const mode = event.type === "heartbeat" ? undefined : this.tailer?.mode ?? undefined;
+    const body = JSON.stringify({ name: this.settings.name, mode, ...event });
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         const res = await fetch(this.url, { method: "POST", headers: { "content-type": "application/json" }, body });

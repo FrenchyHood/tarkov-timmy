@@ -2,15 +2,17 @@
 // into the shape the map page uses. The JSON API stores names as translation keys and links objects by id,
 // so we resolve both here. Shared by the Worker and the daily snapshot job (scripts/snapshot-data.mjs).
 
-const JSON_API = "https://json.tarkov.dev/regular";
+// Our mode names -> tarkov.dev's. Every loader takes one of these modes.
+const GAME_MODES = { regular: "regular", season: "pvp-season" };
 
-async function getJson(path) {
-  const res = await fetch(`${JSON_API}/${path}`, { headers: { "user-agent": "tarkov-timmy (personal project)" } });
+const getJson = (mode) => async (endpoint) => {
+  const path = `${GAME_MODES[mode]}/${endpoint}`;
+  const res = await fetch(`https://json.tarkov.dev/${path}`, { headers: { "user-agent": "tarkov-timmy (personal project)" } });
   if (!res.ok) throw new Error(`json.tarkov.dev/${path}: HTTP ${res.status}`);
   const body = await res.json();
   if (!body?.data) throw new Error(`json.tarkov.dev/${path}: no data`);
   return body.data;
-}
+};
 
 // Rough "worth a detour" score per container type (1 = filler, 5 = always check). Unlisted types are skipped.
 const LOOT_VALUE = {
@@ -24,11 +26,47 @@ const LOOT_VALUE = {
 const pos = (p) => (p ? { x: p.x, y: p.y, z: p.z } : null);
 const outline = (o) => (Array.isArray(o) && o.length ? o.map(pos) : null);
 
-export async function loadMaps() {
-  const [data, en, itemsEn] = await Promise.all([getJson("maps"), getJson("maps_en"), getJson("items_en")]);
+const near = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
+
+// Names tarkov.dev hasn't translated yet (used only while its own translation is missing).
+const MOB_NAMES = {
+  bossPovadyr: "Povodyr", followerPovadyr: "Follower (Povodyr's guard)",
+  untarSecurity: "UNTAR Security", untarPatrolman: "UNTAR Patrol", untarQRF: "UNTAR QRF", untarSniper: "UNTAR Snipers",
+};
+// Bosses that aren't out to kill you on sight; the page lists these apart from real bosses.
+const mobKind = (id) => (id.startsWith("untar") ? "untar" : id === "gifter" ? "event" : undefined);
+
+// Since patch 1.4 some maps list extracts without saying who can use them. The same extracts exist on the
+// map's twin, which does say, so copy from the closest one with the same name there.
+const TWIN_MAP = { "night-factory": "factory", "ground-zero-21": "ground-zero" };
+function factionOf(e, twin) {
+  if (e.faction) return e.faction;
+  const match = (twin?.extracts ?? []).filter((x) => x.name === e.name && x.faction).sort((a, b) => near(a.position, e.position) - near(b.position, e.position))[0];
+  return match?.faction ?? "shared"; // unknown: better shown to everyone than hidden
+}
+
+// Season 2 added extract variants with these name endings: "_UN" (vehicle, paid in euros) and "_vent". tarkov.dev
+// lists them for every mode; the patch notes only describe them for PvP Season. (Reserve isn't on the season's
+// list of changed maps: its "_vent" is the old Sewer Manhole.)
+const isSeasonExtract = (e) => /_(UN|vent)$/.test(e.name);
+function extractsFor(mode, extracts) {
+  const samePlace = (a, b) => a !== b && near(a.position, b.position) < 5;
+  return extracts.filter((e) => mode === "season"
+    // The euro version replaces the normal vehicle extract.
+    ? isSeasonExtract(e) || !extracts.some((x) => /_UN$/.test(x.name) && samePlace(x, e) && /V-?Ex|auto|car/i.test(e.name))
+    // Outside the season, drop a variant that just sits on top of a normal extract.
+    : !(isSeasonExtract(e) && extracts.some((x) => !isSeasonExtract(x) && samePlace(x, e))));
+}
+
+export async function loadMaps(mode = "regular") {
+  const get = getJson(mode);
+  const [data, en, itemsEn] = await Promise.all([get("maps"), get("maps_en"), get("items_en")]);
   const t = (k) => (k == null ? null : en[k] ?? k);
   const item = (id) => (id ? { name: itemsEn[`${id} Name`] ?? id, shortName: itemsEn[`${id} ShortName`] ?? null } : null);
-  const mob = (id) => ({ name: t(data.mobs?.[id]?.name ?? id) });
+  const mob = (id) => {
+    const name = t(data.mobs?.[id]?.name ?? id);
+    return { name: MOB_NAMES[id] && /^(boss|untar)[A-Z]/.test(name) ? MOB_NAMES[id] : name, kind: mobKind(id) };
+  };
   const allMaps = Object.values(data.maps);
   const mapRef = (id) => {
     const m = data.maps[id];
@@ -40,6 +78,7 @@ export async function loadMaps() {
     // Upstream data sometimes tags every extract on a map with the same switch (e.g. all 28 on Customs).
     // A switch shared by every extract isn't a real requirement, so drop it.
     const extracts = m.extracts ?? [];
+    const twin = allMaps.find((x) => x.normalizedName === TWIN_MAP[m.normalizedName]);
     const onEvery = new Set(extracts.length > 2 ? (extracts[0].switches ?? []).filter((id) => extracts.every((e) => e.switches?.includes(id))) : []);
     return {
       id: m.id,
@@ -49,10 +88,11 @@ export async function loadMaps() {
       raidDuration: m.raidDuration,
       players: m.players,
       wiki: m.wiki,
-      extracts: (m.extracts ?? []).map((e) => ({
+      extracts: extractsFor(mode, extracts).map((e) => ({
         id: e.id,
         name: t(e.name),
-        faction: e.faction,
+        faction: factionOf(e, twin),
+        season: (m.nameId !== "RezervBase" && isSeasonExtract(e)) || undefined,
         position: pos(e.position),
         outline: outline(e.outline),
         top: e.top,
@@ -62,8 +102,8 @@ export async function loadMaps() {
       })),
       transits: (m.transits ?? []).map((tr) => ({
         id: tr.id,
-        description: t(tr.description),
-        conditions: t(tr.conditions),
+        description: /^tr_/.test(t(tr.description) ?? "tr_") ? `Transit to ${mapRef(tr.map)?.name ?? "another map"}` : t(tr.description),
+        conditions: /_COND$/.test(t(tr.conditions) ?? "") ? null : t(tr.conditions), // some are untranslated codes
         map: mapRef(tr.map),
         position: pos(tr.position),
         outline: outline(tr.outline),
@@ -99,8 +139,9 @@ export async function loadMaps() {
   return { maps };
 }
 
-export async function loadTasks() {
-  const [data, en, itemsEn, tradersEn] = await Promise.all([getJson("tasks"), getJson("tasks_en"), getJson("items_en"), getJson("traders_en")]);
+export async function loadTasks(mode = "regular") {
+  const get = getJson(mode);
+  const [data, en, itemsEn, tradersEn] = await Promise.all([get("tasks"), get("tasks_en"), get("items_en"), get("traders_en")]);
   const t = (k) => (k == null ? null : en[k] ?? k);
   const short = (id) => ({ shortName: itemsEn[`${id} ShortName`] ?? itemsEn[`${id} Name`] ?? id, name: itemsEn[`${id} Name`] ?? id });
   const questItem = (id) => ({ name: t(data.questItems?.[id]?.name ?? id) });
@@ -138,9 +179,10 @@ export async function loadTasks() {
 
 // Items for the stash helper: prices, best trader, flea rules, and what each item is needed for
 // (quest hand-ins and hideout upgrades), all keyed by item id.
-export async function loadItems() {
+export async function loadItems(mode = "regular") {
+  const get = getJson(mode);
   const [itemsData, itemsEn, tasksData, tasksEn, tradersEn, hideout, hideoutEn] = await Promise.all([
-    getJson("items"), getJson("items_en"), getJson("tasks"), getJson("tasks_en"), getJson("traders_en"), getJson("hideout"), getJson("hideout_en"),
+    get("items"), get("items_en"), get("tasks"), get("tasks_en"), get("traders_en"), get("hideout"), get("hideout_en"),
   ]);
   const name = (id) => itemsEn[`${id} Name`] ?? id;
   const trader = (id) => tradersEn[`${id} Nickname`] ?? id;
@@ -156,7 +198,7 @@ export async function loadItems() {
         w: i.width ?? 1,
         h: i.height ?? 1,
         flea: i.avg24hPrice || i.lastLowPrice || null,
-        fleaLevel: i.minLevelForFlea ?? null,
+        fleaLevel: mode === "season" ? null : i.minLevelForFlea ?? null, // the season's flea opens with a task instead
         noFlea: i.types?.includes("noFlea") ?? false,
         trader: best ? { name: trader(best.trader), price: best.priceRUB } : null,
         buyable: (i.buyFromTrader ?? []).length > 0, // a trader sells it: always replaceable
