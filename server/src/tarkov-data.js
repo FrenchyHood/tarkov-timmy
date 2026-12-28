@@ -3,7 +3,7 @@
 // so we resolve both here. Shared by the Worker and the daily snapshot job (scripts/snapshot-data.mjs).
 
 // Our mode names -> tarkov.dev's. Every loader takes one of these modes.
-const GAME_MODES = { regular: "regular", season: "pvp-season" };
+const GAME_MODES = { regular: "regular", season: "pvp-season", pve: "pve" };
 
 const getJson = (mode) => async (endpoint) => {
   const path = `${GAME_MODES[mode]}/${endpoint}`;
@@ -33,8 +33,8 @@ const MOB_NAMES = {
   bossPovadyr: "Povodyr", followerPovadyr: "Follower (Povodyr's guard)",
   untarSecurity: "UNTAR Security", untarPatrolman: "UNTAR Patrol", untarQRF: "UNTAR QRF", untarSniper: "UNTAR Snipers",
 };
-// Bosses that aren't out to kill you on sight; the page lists these apart from real bosses.
-const mobKind = (id) => (id.startsWith("untar") ? "untar" : id === "gifter" ? "event" : undefined);
+// Spawns that aren't real bosses (UNTAR, Santa, and PvE's AI PMCs); the page lists these apart.
+const mobKind = (id) => (id.startsWith("untar") ? "untar" : id === "gifter" ? "event" : /^pmc(BEAR|USEC)$/.test(id) ? "pmc" : undefined);
 
 // Since patch 1.4 some maps list extracts without saying who can use them. The same extracts exist on the
 // map's twin, which does say, so copy from the closest one with the same name there.
@@ -103,7 +103,7 @@ export async function loadMaps(mode = "regular") {
       transits: (m.transits ?? []).map((tr) => ({
         id: tr.id,
         description: /^tr_/.test(t(tr.description) ?? "tr_") ? `Transit to ${mapRef(tr.map)?.name ?? "another map"}` : t(tr.description),
-        conditions: /_COND$/.test(t(tr.conditions) ?? "") ? null : t(tr.conditions), // some are untranslated codes
+        conditions: /_COND$/i.test(t(tr.conditions) ?? "") ? null : t(tr.conditions), // some are untranslated codes
         map: mapRef(tr.map),
         position: pos(tr.position),
         outline: outline(tr.outline),

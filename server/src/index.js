@@ -9,7 +9,7 @@ const PING_TTL_MS = 3 * 60 * 1000;
 const ROOM_RE = /^[A-Za-z0-9_-]{4,40}$/;
 const NAME_RE = /^[\p{L}\p{N} _.-]{1,24}$/u;
 
-// Which character a player is on. Each has its own quests; "season" also has its own map, quest and price data.
+// Which character a player is on. Each has its own quests, and its own map, quest and price data.
 const PLAYER_MODES = ["regular", "season", "pve"];
 
 // ---------- room codes: 8 random chars + 8-char HMAC tag, so only this server can mint them ----------
@@ -65,11 +65,12 @@ export default {
     const roomCode = parts[1] === "room" ? parts[2] : url.searchParams.get("room");
     const validRoom = roomCode && ROOM_RE.test(roomCode) && env.ROOM_KEY && (await verifyRoom(roomCode, env.ROOM_KEY));
 
-    // GET /api/data/:dataset?room=CODE[&mode=season] — tarkov.dev data, cached in a Durable Object so an upstream outage doesn't break us.
+    // GET /api/data/:dataset?room=CODE[&mode=season|pve] — tarkov.dev data, cached in a Durable Object so an upstream outage doesn't break us.
     if (parts[1] === "data" && LOADERS[parts[2]] && request.method === "GET") {
       if (!validRoom) return json({ error: "unknown room" }, 403);
       const stub = env.ROOMS.get(env.ROOMS.idFromName("__data_cache__"));
-      return stub.getDataset(parts[2], url.searchParams.get("mode") === "season" ? "season" : "regular").then(
+      const mode = url.searchParams.get("mode");
+      return stub.getDataset(parts[2], PLAYER_MODES.includes(mode) ? mode : "regular").then(
         (body) => new Response(body, { headers: { "content-type": "application/json", "cache-control": "public, max-age=300" } }),
         (err) => json({ error: String(err.message || err) }, 503),
       );
@@ -174,8 +175,8 @@ export class RaidRoom extends DurableObject {
       player.raid = { state, map: map ?? prev?.map ?? null, ts: now, startedAt: state === "started" ? (ev.startedAt ?? now) : prev?.startedAt ?? null };
       // The app tells PMC from Scav raids by the start countdown; switch which extracts this player sees.
       if (state === "started" && (ev.faction === "pmc" || ev.faction === "scav")) player.faction = ev.faction;
-      if (state === "loading" && map) {
-        // New raid: forget last raid's extract picks and stale positions on this map.
+      if (map && (state === "loading" || (state === "started" && prev?.state === "matching"))) {
+        // New raid (one that runs on your own PC may skip "loading"): forget last raid's extract picks and stale positions on this map.
         delete this.state.extracts[map];
         delete this.state.extractsUnsure?.[map];
         if (player.pos?.map !== map) player.pos = null;
@@ -310,7 +311,7 @@ export class RaidRoom extends DurableObject {
   // ---------- tarkov.dev data cache (only used by the "__data_cache__" instance) ----------
 
   // Freshness order: cached copy (< 1 h old) → tarkov.dev JSON API → older cached copy →
-  // (season: the regular data) → weekly snapshot committed to the GitHub repo. Any one of them is enough.
+  // (season and PvE: the regular data) → weekly snapshot committed to the GitHub repo. Any one of them is enough.
   async getDataset(dataset, mode) {
     const name = mode === "regular" ? dataset : `${mode}:${dataset}`;
     const meta = (await this.ctx.storage.get(`data:v${DATA_VERSION}:${name}:meta`)) || null;

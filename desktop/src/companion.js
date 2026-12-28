@@ -13,13 +13,26 @@ const POSITION_RE =
 const LOCATION_RE = /Location: ([^,]+)/;
 const PROFILE_RE = /Profileid: (\w+)/;
 const SCENE_RE = /scene preset path:maps\/([A-Za-z0-9_]+)\.bundle/;
-// Scene bundle -> tarkov.dev nameId for bundles seen in real logs; profileStatus fills in the rest.
+// Scene bundle -> tarkov.dev nameId, so the map is known even if a raid's profileStatus line never comes.
 const SCENE_TO_MAP = {
   sandbox_preset: "Sandbox",
   sandbox_start_preset: "Sandbox",
   sandbox_high_preset: "Sandbox_high",
   shopping_mall: "Interchange",
   end_of_line_preset: "End_of_line",
+  factory_day_preset: "factory4_day",
+  factory_night_preset: "factory4_night",
+  customs_preset: "bigmap",
+  woods_preset: "Woods",
+  lighthouse_preset: "Lighthouse",
+  shoreline_preset: "Shoreline",
+  rezerv_base_preset: "RezervBase",
+  city_preset: "TarkovStreets",
+  laboratory_preset: "laboratory",
+  laboratory_dark_preset: "laboratory_dark",
+  terminal_preset: "Terminal",
+  labyrinth_preset: "Labyrinth",
+  icebreaker: "Icebreaker",
 };
 
 // Which character this is: PvP, PvP Season and PvE each have their own quests and stash.
@@ -301,7 +314,11 @@ class LogTailer {
       return { type: "mode", mode: name };
     }
     const selected = SELECTED_RE.exec(line);
-    if (selected) this.selectedProfile = selected[1];
+    if (selected) {
+      this.selectedProfile = selected[1];
+      // The game picks your character again when a raid is over. "UserMatchOver" only shows up for some raids.
+      if (this.raidState === "started") return this.state("ended");
+    }
     if (line.includes("TRACE-NetworkGameCreate profileStatus")) {
       this.raidProfile = PROFILE_RE.exec(line)?.[1] ?? null;
       const m = LOCATION_RE.exec(line);
@@ -319,6 +336,7 @@ class LogTailer {
     } else if (line.includes("Network game matching aborted") || line.includes("Network game matching cancelled") || line.includes("Got notification | UserMatchOver")) {
       return this.state("ended");
     } else if (line.includes("application|scene preset path:")) {
+      this.raidProfile = null; // a new raid: don't judge PMC/Scav by the last one
       const m = SCENE_RE.exec(line);
       if (m && SCENE_TO_MAP[m[1]]) this.map = SCENE_TO_MAP[m[1]];
       if (this.raidState === null || this.raidState === "ended") return this.state("matching");

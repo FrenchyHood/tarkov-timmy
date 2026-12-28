@@ -48,7 +48,7 @@ const app = {
   maps: [],              // tarkov.dev maps
   tasks: [],             // tarkov.dev tasks
   calibration: {},
-  dataMode: store.get("dataMode", "regular"), // whose data is loaded: "regular" (also PvE) or "season"
+  dataMode: store.get("dataMode", "regular"), // whose data is loaded: "regular", "season" or "pve"
   mapId: null,           // current tarkov.dev map id
   followMe: true,        // switch map automatically when my raid map changes
   lastMyMap: null,
@@ -207,17 +207,17 @@ async function loadData(attempt = 0) {
 }
 
 async function fetchData(name) {
-  const res = await fetch(`/api/data/${name}?room=${encodeURIComponent(app.room)}${inSeason() ? "&mode=season" : ""}`);
+  const res = await fetch(`/api/data/${name}?room=${encodeURIComponent(app.room)}${app.dataMode === "regular" ? "" : `&mode=${app.dataMode}`}`);
   if (res.status === 403) { roomNotFound(); throw new Error("unknown room"); }
   const body = await res.json();
   if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
   return body;
 }
 
-// PvP and Season have different quests, prices and spawns, so load the set for the character I'm on.
+// PvP, Season and PvE have different quests, prices and spawns, so load the set for the character I'm on.
 function syncDataMode() {
   const mine = me();
-  const mode = mine?.mode === "season" ? "season" : "regular";
+  const mode = mine?.mode ?? "regular";
   if (!mine || mode === app.dataMode) return;
   app.dataMode = mode;
   store.set("dataMode", mode);
@@ -715,10 +715,13 @@ function drawStatic(map, cal) {
       .addTo(transits);
   }
 
-  // Danger zones come in many small pieces: draw every outline, but label each group of nearby
-  // same-type pieces once (e.g. Lighthouse: 116 pieces → 13 labels).
+  // Danger zones come in many small overlapping boxes: merge them into smooth areas, and label each group of
+  // nearby same-type pieces once (e.g. Lighthouse: 116 pieces → 13 labels).
+  for (const rings of hazardAreas(map)) {
+    L.polygon(rings.map((r) => r.map(pos)), { color: "#ff9b3d", weight: 1.5, fillOpacity: 0.15, dashArray: "4 4", interactive: false }).addTo(hazards);
+  }
   for (const group of clusterBy((map.hazards ?? []).filter((z) => z.position), (z) => z.position, 80, (z) => z.hazardType)) {
-    for (const z of group) outline(z.outline, "#ff9b3d", hazards, { dashArray: "4 4" });
+    if (!MERGED_HAZARDS.has(group[0].hazardType)) for (const z of group) outline(z.outline, "#ff9b3d", hazards, { dashArray: "4 4" });
     const type = HAZARD_LABEL[group[0].hazardType] ?? group[0].hazardType;
     L.marker(pos(centroid(group.map((z) => z.position))), { icon: pinIcon({ color: "var(--hazard)", label: type }) })
       .bindPopup(`<h4>${esc(type)}</h4><div class="muted">${group.length > 1 ? `${group.length} areas close together` : esc(group[0].name ?? "")}</div>`)
@@ -769,6 +772,134 @@ function drawStatic(map, cal) {
   for (const s of map.btrStops ?? []) {
     L.marker(pos(s), { icon: pinIcon({ color: "#9aa0a6", label: `BTR: ${s.name}` }) }).addTo(btr);
   }
+}
+
+// ---------- smooth danger zones ----------
+// Outlines around all the touching boxes of one hazard type. Works on a grid of distances: grow the boxes by
+// `close` metres (joining them and filling notches), then shrink back to `edge` metres outside the original
+// boxes. The edge is always outside, so an area is never drawn smaller than the real danger. Wide zones get
+// rounder corners than single mines. Boxes with a real gap between them stay separate: it may be the way through.
+
+const MERGED_HAZARDS = new Set(["minefield", "sniper"]); // The Labyrinth's traps sit inside each other: left alone
+const JOIN_GAP = 3; // metres
+const hazardCache = new WeakMap(); // map -> areas
+
+function hazardAreas(map) {
+  if (hazardCache.has(map)) return hazardCache.get(map);
+  const areas = [];
+  for (const type of MERGED_HAZARDS) {
+    const groups = []; // boxes close enough to merge
+    for (const poly of (map.hazards ?? []).filter((h) => h.hazardType === type && h.outline?.length > 2).map((h) => h.outline)) {
+      const b = { x0: Math.min(...poly.map((p) => p.x)), x1: Math.max(...poly.map((p) => p.x)), z0: Math.min(...poly.map((p) => p.z)), z1: Math.max(...poly.map((p) => p.z)) };
+      const touching = groups.filter((g) => g.boxes.some((o) => b.x0 - JOIN_GAP < o.x1 && b.x1 + JOIN_GAP > o.x0 && b.z0 - JOIN_GAP < o.z1 && b.z1 + JOIN_GAP > o.z0));
+      for (const g of touching) groups.splice(groups.indexOf(g), 1);
+      groups.push({ polys: [poly, ...touching.flatMap((g) => g.polys)], boxes: [b, ...touching.flatMap((g) => g.boxes)] });
+    }
+    for (const g of groups) areas.push(smoothUnion(g));
+  }
+  hazardCache.set(map, areas);
+  return areas;
+}
+
+// Squared distance from a point to a line segment.
+function segDist2(x, z, ax, az, bx, bz) {
+  const dx = bx - ax, dz = bz - az;
+  const t = Math.max(0, Math.min(1, ((x - ax) * dx + (z - az) * dz) / (dx * dx + dz * dz || 1)));
+  const ex = x - ax - t * dx, ez = z - az - t * dz;
+  return ex * ex + ez * ez;
+}
+// Distance from a point to a polygon's edge, negative inside.
+function polyDist(x, z, poly) {
+  let d = Infinity, inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[i], b = poly[j];
+    d = Math.min(d, segDist2(x, z, a.x, a.z, b.x, b.z));
+    if (a.z > z !== b.z > z && x < ((b.x - a.x) * (z - a.z)) / (b.z - a.z) + a.x) inside = !inside;
+  }
+  return inside ? -Math.sqrt(d) : Math.sqrt(d);
+}
+
+function smoothUnion({ polys, boxes }) {
+  const side = (p, i) => Math.hypot(p[i].x - p[i + 1].x, p[i].z - p[i + 1].z);
+  const widths = polys.map((p) => Math.min(side(p, 0), side(p, 1))).sort((a, b) => a - b);
+  const edge = Math.max(1.5, Math.min(6, widths[widths.length >> 1] * 0.15)), close = edge * 3;
+  const pad = close + 4;
+  const x0 = Math.min(...boxes.map((b) => b.x0)) - pad, z0 = Math.min(...boxes.map((b) => b.z0)) - pad;
+  const sx = Math.max(...boxes.map((b) => b.x1)) + pad - x0, sz = Math.max(...boxes.map((b) => b.z1)) + pad - z0;
+  const step = Math.max(1, Math.min(3, Math.max(sx, sz) / 200));
+  const w = Math.ceil(sx / step) + 1, h = Math.ceil(sz / step) + 1;
+  const field = (f) => {
+    const out = new Float64Array(w * h);
+    for (let i = 0; i < out.length; i++) out[i] = f(x0 + (i % w) * step, z0 + Math.floor(i / w) * step, i);
+    return out;
+  };
+  // Distance to the nearest box. Boxes further than `close` + a few metres can't matter, so skip those.
+  const near = field((x, z) => {
+    let d = pad;
+    for (let n = 0; n < polys.length; n++) {
+      const b = boxes[n];
+      if (x > b.x0 - pad && x < b.x1 + pad && z > b.z0 - pad && z < b.z1 + pad) d = Math.min(d, polyDist(x, z, polys[n]));
+    }
+    return d;
+  });
+  const grown = contour(near, w, h, close);
+  const at = ([gx, gz]) => ({ x: x0 + gx * step, z: z0 + gz * step });
+  // The grown shape's edge, bucketed by area so each point only looks at the pieces around it.
+  const buckets = new Map(), bucket = (v) => Math.floor(v / (close + step));
+  for (const [a, b] of grown) {
+    const p = at(a), q = at(b), k = `${bucket(p.x)},${bucket(p.z)}`;
+    (buckets.get(k) ?? buckets.set(k, []).get(k)).push([p.x, p.z, q.x, q.z]);
+  }
+  // How far inside the grown shape each point is; only points near the final edge matter.
+  const closed = field((x, z, i) => {
+    if (near[i] > close) return close - edge + 1;
+    if (near[i] <= 0) return -edge;
+    let d = close * close;
+    for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) {
+      for (const g of buckets.get(`${bucket(x) + i},${bucket(z) + j}`) ?? []) d = Math.min(d, segDist2(x, z, g[0], g[1], g[2], g[3]));
+    }
+    return close - edge - Math.sqrt(d);
+  });
+  return joinRings(contour(closed, w, h, 0)).map((ring) => ring.map(at));
+}
+
+// Marching squares: the line where the field crosses `level`, as unordered segments in grid units.
+function contour(f, w, h, level) {
+  const segs = [];
+  for (let y = 0; y < h - 1; y++) for (let x = 0; x < w - 1; x++) {
+    const c = [[x, y], [x + 1, y], [x + 1, y + 1], [x, y + 1]];
+    const v = c.map(([a, b]) => f[b * w + a] - level);
+    const cuts = [];
+    for (let i = 0; i < 4; i++) {
+      const j = (i + 1) % 4;
+      if (v[i] < 0 === v[j] < 0) continue;
+      // Always interpolate from the same end, so neighbouring squares produce the identical point.
+      const [p, q, vp, vq] = i < 2 ? [c[i], c[j], v[i], v[j]] : [c[j], c[i], v[j], v[i]];
+      const t = vp / (vp - vq);
+      cuts.push([p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t]);
+    }
+    for (let i = 0; i + 1 < cuts.length; i += 2) segs.push([cuts[i], cuts[i + 1]]);
+  }
+  return segs;
+}
+function joinRings(segs) {
+  const key = (p) => `${p[0].toFixed(4)},${p[1].toFixed(4)}`;
+  const ends = new Map();
+  for (const s of segs) for (const p of s) (ends.get(key(p)) ?? ends.set(key(p), []).get(key(p))).push(s);
+  const left = new Set(segs), rings = [];
+  for (const first of segs) {
+    if (!left.delete(first)) continue;
+    const ring = [first[0], first[1]];
+    for (;;) {
+      const k = key(ring.at(-1));
+      const next = ends.get(k).find((s) => left.has(s));
+      if (!next) break;
+      left.delete(next);
+      ring.push(key(next[0]) === k ? next[1] : next[0]);
+    }
+    if (ring.length > 3) rings.push(ring);
+  }
+  return rings;
 }
 
 // Groups items (sharing `keyOf`, if given) that are within `radius` metres of each other. "chain" joins an
@@ -933,6 +1064,7 @@ function renderBossesTab() {
   // Several groups of the same enemy (e.g. four UNTAR patrols) share a row.
   const groups = new Map();
   for (const b of map.bosses ?? []) {
+    if (b.boss.kind === "pmc") continue; // summed up in one line below
     const key = `${b.boss.name}|${b.spawnChance}|${b.spawnTrigger ?? ""}`;
     const g = groups.get(key);
     groups.set(key, g ? { ...g, count: g.count + 1, spawnLocations: [...g.spawnLocations, ...(b.spawnLocations ?? [])] } : { ...b, count: 1, spawnLocations: b.spawnLocations ?? [] });
@@ -940,7 +1072,11 @@ function renderBossesTab() {
   const places = (b) => b.count === 1 ? b.spawnLocations.map((l) => `${esc(l.name)} ${Math.round(l.chance * 100)}%`).join(" · ")
     : `${b.count} groups: ${esc([...new Set(b.spawnLocations.map((l) => l.name))].join(" · "))}`;
   const bosses = [...groups.values()].sort((a, b) => (rank[a.boss.kind] ?? 0) - (rank[b.boss.kind] ?? 0) || b.spawnChance - a.spawnChance);
-  const hazards = map.hazards ?? [];
+  // PvE's AI PMCs arrive in many small squads, each with its own odds.
+  const pmcs = (map.bosses ?? []).filter((b) => b.boss.kind === "pmc");
+  const sure = pmcs.filter((b) => b.spawnChance >= 1).length;
+  // Same grouping as the labels on the map.
+  const hazards = clusterBy((map.hazards ?? []).filter((z) => z.position), (z) => z.position, 80, (z) => z.hazardType);
   el.innerHTML = `
     <div class="section-title">Bosses & special spawns · ${esc(map.name)}</div>
     ${bosses.map((b, i) => `
@@ -950,10 +1086,12 @@ function renderBossesTab() {
           <div class="sub">${places(b) || "Location varies"}</div>
           ${b.spawnTrigger ? `<div class="sub">Trigger: ${esc(b.spawnTrigger)}</div>` : ""}</span>
       </div>`).join("") || `<div class="muted">No bosses on this map.</div>`}
-    ${hazards.length ? `<div class="section-title">Danger zones</div>` + hazards.map((h, i) => `
+    ${pmcs.length ? `<div class="row"><span class="dot" style="background:var(--untar);border-radius:2px"></span>
+        <span class="main"><div class="title">AI PMCs <span class="tag">PvE</span></div><div class="sub">Up to ${pmcs.length} squads of BEARs and USECs${sure ? `, ${sure} of them every raid` : ""}</div></span></div>` : ""}
+    ${hazards.length ? `<div class="section-title">Danger zones</div>` + hazards.map(([h, ...more], i) => `
       <div class="row" data-hazard="${i}"><span class="dot" style="background:var(--hazard)"></span>
-        <span class="main"><div class="title">${esc(HAZARD_LABEL[h.hazardType] ?? h.hazardType)}</div><div class="sub">${esc(h.name ?? "")}</div></span></div>`).join("") : ""}
-    <p class="muted" style="font-size:12px">Spawn chances are tarkov.dev's current ${inSeason() ? "PvP Season" : "PvP"} values. ${map.players ? `Players: ${esc(map.players)}.` : ""}</p>
+        <span class="main"><div class="title">${esc(HAZARD_LABEL[h.hazardType] ?? h.hazardType)}</div><div class="sub">${esc(h.name ?? "")}${more.length ? ` · ${more.length + 1} pieces` : ""}</div></span></div>`).join("") : ""}
+    <p class="muted" style="font-size:12px">Spawn chances are tarkov.dev's current ${{ season: "PvP Season", pve: "PvE" }[app.dataMode] ?? "PvP"} values. ${map.players ? `Players: ${esc(map.players)}.` : ""}</p>
   `;
   for (const row of el.querySelectorAll("[data-boss]")) {
     row.onclick = () => {
@@ -962,7 +1100,7 @@ function renderBossesTab() {
       if (p) flyTo(p);
     };
   }
-  for (const row of el.querySelectorAll("[data-hazard]")) row.onclick = () => flyTo(hazards[row.dataset.hazard].position);
+  for (const row of el.querySelectorAll("[data-hazard]")) row.onclick = () => flyTo(centroid(hazards[row.dataset.hazard].map((h) => h.position)));
 }
 
 // ---------- quests ----------
@@ -1390,7 +1528,7 @@ const VALUABLE_PER_SLOT = 40000;
 // find). An item needed found-in-raid later is worth holding only if it's at least this valuable.
 const RARE_PRICE = 40000;
 const JUNK_PER_SLOT = 5000;
-const hideoutKey = () => (inSeason() ? "hideoutLevels:season" : "hideoutLevels"); // each character has its own hideout
+const hideoutKey = () => (app.dataMode === "regular" ? "hideoutLevels" : `hideoutLevels:${app.dataMode}`); // each character has its own hideout
 const stash = {
   data: null, loading: null, tab: desktop ? "scan" : "check", query: "", squad: store.get("stashSquad", true), hideout: store.get(hideoutKey(), {}),
   scan: null, scanning: false, selected: null, fixes: store.get("scanFixes", {}), // stash scanner (desktop app only)

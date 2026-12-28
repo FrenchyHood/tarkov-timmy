@@ -407,7 +407,7 @@ const mapData = new Map(); // mode -> { at, maps }
 async function getMaps(mode) {
   const have = mapData.get(mode);
   if (have && Date.now() - have.at < 60 * 60 * 1000) return have.maps;
-  const res = await fetch(`${settings.server.replace(/\/$/, "")}/api/data/maps?room=${settings.room}${mode === "season" ? "&mode=season" : ""}`);
+  const res = await fetch(`${settings.server.replace(/\/$/, "")}/api/data/maps?room=${settings.room}${mode && mode !== "regular" ? `&mode=${mode}` : ""}`);
   if (!res.ok) throw new Error(`map data: HTTP ${res.status}`);
   const { maps } = await res.json();
   mapData.set(mode, { at: Date.now(), maps });
