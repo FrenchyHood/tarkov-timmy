@@ -50,8 +50,9 @@ const app = {
   calibration: {},
   dataMode: store.get("dataMode", "regular"), // whose data is loaded: "regular", "season" or "pve"
   mapId: null,           // current tarkov.dev map id
-  followMe: true,        // switch map automatically when my raid map changes
+  followMe: true,        // show my raid's map; off once I pick a map by hand, until my next raid
   lastMyMap: null,
+  lastRaid: null,        // my raid as of the last server update, to spot a new one
   floor: "",
   floorMode: "auto",     // "auto" follows my screenshot height; "manual" once a floor is picked
   leaflet: null,
@@ -268,15 +269,28 @@ function myMapNameId() {
   return mine?.raid && mine.raid.state !== "ended" && mine.raid.map ? mine.raid.map : mine?.pos?.map ?? null;
 }
 
+// Every new raid (or transit to another map) brings its map up, even if I picked another one by hand since the
+// last raid. Picking one during a raid sticks until the next.
+function followRaidMap() {
+  const raid = me()?.raid ?? null;
+  const prev = app.lastRaid;
+  app.lastRaid = raid;
+  const active = (r) => !!r && r.state !== "ended";
+  const newRaid = active(raid) && (!active(prev) || raid.map !== prev.map
+    // The end of the last raid went unseen (e.g. the page was asleep).
+    || (prev.state === "started" && (raid.state !== "started" || raid.startedAt !== prev.startedAt)));
+  const mapNameId = myMapNameId();
+  const moved = !!mapNameId && mapNameId !== app.lastMyMap && !(raid && !active(raid)); // a raid ending isn't a move
+  if (!mapNameId || !(newRaid || moved)) return;
+  app.lastMyMap = mapNameId;
+  app.followMe = true;
+  const target = app.maps.find((m) => m.nameId === mapNameId);
+  if (target && target.id !== app.mapId) selectMap(target.id);
+}
+
 function onServerState() {
   syncDataMode();
-  // Follow my raid onto its map (once the map list has loaded).
-  const mapNameId = myMapNameId();
-  if (mapNameId && mapNameId !== app.lastMyMap && app.maps.length) {
-    app.lastMyMap = mapNameId;
-    const target = app.maps.find((m) => m.nameId === mapNameId);
-    if (target && app.followMe && target.id !== app.mapId) selectMap(target.id);
-  }
+  if (app.maps.length) followRaidMap();
   renderFaction();
   drawPlayers();
   drawPings();
