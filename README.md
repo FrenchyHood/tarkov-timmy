@@ -31,7 +31,7 @@ The overlay is a normal always-on-top window, not an injected one. It shows over
 ## Using it
 
 - **Create a room** on the site, then click **Invite** to copy the link for your squad.
-- **Extracts:** in raid, double-tap **O**, then tick your extracts in the Extracts tab. The whole squad sees them highlighted, and the picks reset each raid.
+- **Extracts:** in raid, double-tap **O** and press your screenshot key while the list is open. The app reads the list (OCR, on your PC; English game text) and ticks those extracts for the whole squad, marking `??:??:??` ones as maybe closed. Ticking by hand in the Extracts tab works too. Picks reset each raid.
 - **Pings:** right-click (or long-press on a phone) the map: Go here / Enemy / Loot / Danger / I'm here. Squadmates get a sound and a Windows notification.
 - **Quests:** detected automatically from Tarkov's logs (accepted quests appear, finished ones drop off), or tick them by hand. Objectives show on the map in your color for everyone.
 - **Route tab:** a suggested order to visit your squad's quest objectives plus the best-value loot containers on the way, ending at your ticked extract. Straight lines between stops (there's no walkable-path data for Tarkov). Stops you've screenshotted near drop off.

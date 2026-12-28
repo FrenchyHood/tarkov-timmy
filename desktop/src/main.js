@@ -400,6 +400,40 @@ function latestMenuScreenshot() {
 
 companion.on("menu-screenshot", (file) => scanScreenshot(file));
 
+// ---------- extract list ----------
+// An in-raid screenshot with the extract list open (double-tap O) ticks those extracts for the squad.
+
+const mapData = new Map(); // mode -> { at, maps }
+async function getMaps(mode) {
+  const have = mapData.get(mode);
+  if (have && Date.now() - have.at < 60 * 60 * 1000) return have.maps;
+  const res = await fetch(`${settings.server.replace(/\/$/, "")}/api/data/maps?room=${settings.room}${mode === "season" ? "&mode=season" : ""}`);
+  if (!res.ok) throw new Error(`map data: HTTP ${res.status}`);
+  const { maps } = await res.json();
+  mapData.set(mode, { at: Date.now(), maps });
+  return maps;
+}
+
+companion.onRaidScreenshot = ({ file, map, mode, faction }) => {
+  const job = scanQueue.then(async () => {
+    await new Promise((r) => setTimeout(r, 1500)); // let Tarkov finish writing the file
+    const all = (await getMaps(mode)).find((m) => m.nameId === map)?.extracts ?? [];
+    const possible = all.filter((e) => !faction || e.faction === faction || e.faction === "shared");
+    if (!possible.length) return;
+    const rows = await require("./scanner/extract-list").readExtractList(file, possible, app.getPath("userData"));
+    const read = rows?.filter((r) => r.extract) ?? [];
+    if (!read.length || read.length < rows.length / 2) return; // list not open, or too garbled to trust
+    companion.send({
+      type: "extracts", map,
+      ids: read.map((r) => r.extract.id),
+      unsure: read.filter((r) => r.unsure).map((r) => r.extract.id),
+      possible: possible.map((e) => e.id),
+    });
+  });
+  scanQueue = job.catch(() => {});
+  return job;
+};
+
 // ---------- IPC ----------
 
 function fromSite(e) {

@@ -456,4 +456,4 @@ async function shutdown() {
   if (decoder && !decoder.isDestroyed()) decoder.destroy();
 }
 
-module.exports = { scanStash, detectGrid, loadImage, shutdown };
+module.exports = { scanStash, detectGrid, loadImage, shutdown, getOcr, clean, fuzzyCost };

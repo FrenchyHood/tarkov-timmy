@@ -177,8 +177,19 @@ export class RaidRoom extends DurableObject {
       if (state === "loading" && map) {
         // New raid: forget last raid's extract picks and stale positions on this map.
         delete this.state.extracts[map];
+        delete this.state.extractsUnsure?.[map];
         if (player.pos?.map !== map) player.pos = null;
       }
+    } else if (ev.type === "extracts") {
+      // Read off a screenshot of the in-game list. It's the full list for that player's side, so it replaces
+      // those picks and leaves a squadmate's (e.g. a Scav's) alone.
+      if (!map) return { ok: false, error: "missing map" };
+      const ids = (a) => (Array.isArray(a) ? a.filter((i) => typeof i === "string" && i.length <= 64).slice(0, 40) : []);
+      const merge = (old, add) => [...new Set([...(old ?? []).filter((id) => !possible.has(id)), ...ids(add)])].slice(0, 40);
+      const possible = new Set(ids(ev.possible));
+      this.state.extracts[map] = merge(this.state.extracts[map], ev.ids);
+      this.state.extractsUnsure ??= {};
+      this.state.extractsUnsure[map] = merge(this.state.extractsUnsure[map], ev.unsure);
     } else if (ev.type === "quests") {
       // From the game's logs: add quests started in game, drop ones finished/failed. Manual ticks are kept.
       const ids = (a) => (Array.isArray(a) ? a.filter((i) => typeof i === "string" && /^[0-9a-f]{24}$/.test(i)).slice(0, 2000) : []);

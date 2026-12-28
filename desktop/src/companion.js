@@ -233,6 +233,7 @@ class LogTailer {
     this.raidState = null;
     this.mode = null;
     this.selectedProfile = null;
+    this.faction = null;
   }
 
   scan() {
@@ -313,7 +314,8 @@ class LogTailer {
     } else if (line.includes("application|GameStarted")) {
       const countdown = this.startingAt ? lineTime(line) - this.startingAt : 0;
       this.startingAt = null;
-      return this.state("started", { faction: this.raidFaction(countdown) });
+      this.faction = this.raidFaction(countdown);
+      return this.state("started", { faction: this.faction });
     } else if (line.includes("Network game matching aborted") || line.includes("Network game matching cancelled") || line.includes("Got notification | UserMatchOver")) {
       return this.state("ended");
     } else if (line.includes("application|scene preset path:")) {
@@ -351,6 +353,7 @@ class Companion extends EventEmitter {
   constructor() {
     super();
     this.timers = [];
+    this.onRaidScreenshot = null; // async ({ file, map, mode, faction }), set by the app
     this.status = { running: false, game: null, logsDir: null, screenshotsDir: null, raid: null, map: null, lastPosition: null, server: "idle", lastError: null };
   }
 
@@ -465,7 +468,10 @@ class Companion extends EventEmitter {
       const map = this.tailer?.map ?? null;
       this.setStatus({ lastPosition: { ...pos, map, at: Date.now() } });
       this.send({ type: "position", map, ...pos });
-      if (this.settings.deleteScreenshots) this.pendingDelete.set(name, Date.now());
+      // The extract list may be open in this one: let the app read it before the file goes.
+      const done = () => this.settings.deleteScreenshots && this.pendingDelete.set(name, Date.now());
+      if (map && this.onRaidScreenshot) this.onRaidScreenshot({ file: path.join(dir, name), map, mode: this.tailer.mode, faction: this.tailer.faction }).catch(() => {}).then(done);
+      else done();
     }
     this.seen = names;
     // The game may still be writing the file; wait a few seconds before deleting.

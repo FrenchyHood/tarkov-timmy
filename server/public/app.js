@@ -841,6 +841,7 @@ function chosenExtracts() {
 }
 function extractRequirements(e) {
   const req = [];
+  if (chosenExtracts().has(e.id) && app.server?.extractsUnsure?.[currentMap()?.nameId]?.includes(e.id)) req.push("??? May not be open");
   if (e.transferItem) req.push(e.transferItem.count > 1 ? `Pay ${e.transferItem.count.toLocaleString()} ${e.transferItem.item.shortName ?? e.transferItem.item.name}` : `Needs: ${e.transferItem.item.name}`);
   for (const s of e.switches ?? []) req.push(`Needs: ${s.name}`);
   if (e.faction === "shared") req.push("PMC & Scav");
@@ -890,7 +891,7 @@ function renderExtractsTab() {
   list.sort((a, b) => (order[a.faction] ?? 2) - (order[b.faction] ?? 2) || a.name.localeCompare(b.name));
   const transits = map.transits ?? [];
   el.innerHTML = `
-    <div class="hint">In raid, double-tap <b>O</b> to see your extracts, then tick them here so the whole squad sees them.</div>
+    <div class="hint">In raid, double-tap <b>O</b> to see your extracts and press your <b>screenshot key</b> while the list is open: the Tarkov Timmy app ticks them here for the whole squad. You can also tick them by hand.</div>
     ${calibrationFor(map)?.grid ? `<div class="hint warn">Nobody has drawn a map of ${esc(map.name)} yet, so this is a plain ${calibrationFor(map).grid} m grid. Positions, extracts and pings are still in the right places.</div>` : ""}
     ${inSeason() && map.bosses?.some((b) => b.boss.kind === "untar") ? `<div class="hint warn"><b>Season rules:</b> some extracts are closed to enemies of UNTAR, open late, or need you to be solo or have certain gear or skills. Trust the in-game list.</div>` : ""}
     <div class="section-title">${myFaction() === "scav" ? "Scav" : "PMC"} extracts · ${esc(map.name)}</div>
@@ -899,7 +900,7 @@ function renderExtractsTab() {
         <input type="checkbox" ${chosen.has(e.id) ? "checked" : ""} />
         <span class="dot" style="background:${FACTION_COLOR[e.faction]}"></span>
         <span class="main"><div class="title">${esc(e.name)}</div>
-          <div class="sub">${extractRequirements(e).map((r) => `<span class="tag ${r.startsWith("Pay") || r.startsWith("Needs") ? "warn" : ""}">${esc(r)}</span>`).join("")}</div></span>
+          <div class="sub">${extractRequirements(e).map((r) => `<span class="tag ${/^(Pay|Needs|\?)/.test(r) ? "warn" : ""}">${esc(r)}</span>`).join("")}</div></span>
       </label>`).join("") || `<div class="muted">No extract data for this map.</div>`}
     ${transits.length ? `<div class="section-title">Transits</div>` + transits.map((t, i) => `
       <div class="row" data-transit="${i}"><span class="dot" style="background:var(--transit)"></span>
