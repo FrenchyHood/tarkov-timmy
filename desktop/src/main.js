@@ -362,6 +362,7 @@ function scanScreenshot(file, { manual = false } = {}) {
       const { scanStash } = require("./scanner/stash-scan");
       const result = await scanStash(file, await getStashItems(), app.getPath("userData"));
       const found = result.ok ? result.items.filter((i) => i.id).length : 0;
+      const inCases = (result.cases ?? []).reduce((n, c) => n + c.items.filter((i) => i.id).length, 0);
       // Mostly unreadable means it's some other screen with a grid (selling to a trader, for one): not a scan
       // to show, and not a screenshot to delete.
       if (!result.ok || found < 3 || found < result.items.length * 0.6 || result.missed > 0.3) {
@@ -377,7 +378,7 @@ function scanScreenshot(file, { manual = false } = {}) {
       // Only stash screenshots that scanned successfully are removed; anything else is left alone.
       if (settings.deleteScreenshots) fs.promises.unlink(file).catch(() => {});
       mainWin?.webContents.send("timmy:stash-scan", result);
-      notify("Stash scanned", `${found} items recognised. Open Tarkov Timmy → Stash to see what to keep and sell.`);
+      notify("Stash scanned", `${found} items recognised${inCases ? `, plus ${inCases} in the opened case` : ""}. Open Tarkov Timmy → Stash to see what to keep and sell.`);
     } catch (e) {
       notify("Stash scan failed", String(e.message || e).slice(0, 150));
     } finally {

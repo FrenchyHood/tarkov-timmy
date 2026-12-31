@@ -27,11 +27,12 @@ app.whenReady().then(async () => {
       const r = await scanStash(file, items, dataDir);
       if (!r.ok) { log(path.basename(file), "->", r.reason); continue; }
       log(`\n${path.basename(file)}: ${r.items.length} labels in ${r.ms} ms, grid ${r.grid.cols}x${r.grid.rows} @ ${r.grid.c}px origin (${r.grid.x0}, ${r.grid.y0}) strength ${r.grid.strength} missed ${r.missed}`);
-      for (const it of r.items) {
+      for (const k of r.cases ?? []) log(`  case "${k.title}": ${k.items.length} items, grid ${k.grid.cols}x${k.grid.rows} origin (${k.grid.x0}, ${k.grid.y0}) missed ${k.missed}`);
+      for (const it of [...r.items, ...(r.cases ?? []).flatMap((k) => k.items)]) {
         log(`  r${it.row}c${it.col}`.padEnd(8), JSON.stringify(it.label).padEnd(16), "->", (it.name || "??").padEnd(52),
           `${it.how || ""} ${it.confidence.toFixed(2)}${it.fir ? "  FIR" : ""}`);
       }
-      fs.writeFileSync(path.join(dataDir, path.basename(file) + ".json"), JSON.stringify({ ...r, image: undefined }, null, 1));
+      fs.writeFileSync(path.join(dataDir, path.basename(file) + ".json"), JSON.stringify({ ...r, image: undefined, cases: r.cases?.map((k) => ({ ...k, image: undefined })) }, null, 1));
       fs.writeFileSync(path.join(dataDir, path.basename(file) + ".crop.jpg"), Buffer.from(r.image.split(",")[1], "base64"));
     }
   } catch (e) {

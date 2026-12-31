@@ -1903,9 +1903,12 @@ const TRASH = "trash-ammo"; // pseudo buyer: highlights the trash ammo in the pi
 const KEEP_COPIES = 2; // of a good (not best) part; colour versions count as the same part
 const partFamily = (item) => item.name.replace(/\s*\([^)]*\)\s*$/, "");
 
+const scanPanes = (s) => (s ? [s, ...(s.cases ?? [])] : []);
+
 function scanItems() {
   const d = stash.data, s = stash.scan;
-  const items = (s?.items ?? []).map((it) => {
+  // The stash (pane 0), then any case that was open in the picture.
+  const items = scanPanes(s).flatMap((p, pane) => p.items.map((it) => ({ ...it, pane }))).map((it) => {
     const fixId = savedFix(it);
     const id = fixId ?? it.id;
     const item = id ? d.byId.get(id) : null;
@@ -1928,7 +1931,7 @@ function renderScan() {
   const body = $("#stash-body");
   const s = stash.scan;
   const intro = `<div class="hint">Out of raid, open your stash in Tarkov and press your <b>screenshot key</b>. Tarkov Timmy reads the items off the picture
-    (on this PC, nothing is uploaded) and shows what to keep and sell. Scroll and press it again for the next part of your stash.</div>`;
+    (on this PC, nothing is uploaded) and shows what to keep and sell. Scroll and press it again for the next part of your stash. To scan a case too, open it and drag its window off the stash.</div>`;
   const scanBtn = `<button class="btn" id="scan-latest">${stash.scanning ? "Scanning…" : "Scan my latest screenshot"}</button>`;
   if (!s) {
     body.innerHTML = `${intro}${scanBtn}`;
@@ -1958,8 +1961,6 @@ function renderScan() {
   const trash = known.filter(isTrash);
   if (!sell.has(stash.sellTo) && !(stash.sellTo === TRASH && trash.length)) stash.sellTo = null;
   const sel = items[stash.selected] ?? null;
-  const { cols, rows } = s.grid;
-
   body.innerHTML = `
     <div class="scan-head">
       <div class="scan-chips">
@@ -1973,9 +1974,12 @@ function renderScan() {
     ${gunsBar()}
     <div class="scan-cols">
       <div>
-        <div class="scan-img" style="aspect-ratio:${cols} / ${rows}">
-          <img src="${s.image}" alt="Your stash" />
+        ${scanPanes(s).map((p, pane) => { const { cols, rows } = p.grid; return `
+        ${pane ? `<div class="section-title">Opened case${p.title ? ` · ${esc(p.title)}` : ""}</div>` : ""}
+        <div class="scan-img" style="aspect-ratio:${cols} / ${rows}${cols < 10 ? `;width:${cols * 10}%` : ""}">
+          <img src="${p.image}" alt="${pane ? "Opened case" : "Your stash"}" />
           ${items.map((i, n) => {
+            if (i.pane !== pane) return "";
             // Newer app versions measure each item on screen (a modded gun is bigger than its plain size).
             const w = Math.min(i.bw ?? i.item?.w ?? 1, i.col + 1), h = Math.min(i.bh ?? i.item?.h ?? 1, rows - i.row);
             const sells = (i.kind === "sell" || i.kind === "valuable") && i.v.sale;
@@ -1984,7 +1988,7 @@ function renderScan() {
               style="left:${((i.col + 1 - w) / cols) * 100}%;top:${(i.row / rows) * 100}%;width:${(w / cols) * 100}%;height:${(h / rows) * 100}%"
               title="${esc(i.item?.name ?? `Unrecognised: ${i.label}`)}${sells ? ` · sell to ${esc(sells.where)} ${rub(sells.price)}` : ""}">${sells ? saleIcon(sells, "on-box") : ""}${isTrash(i) ? `<span class="trash-mark">trash</span>` : ""}</button>`;
           }).join("")}
-        </div>
+        </div>`; }).join("")}
         <div class="sub" style="margin-top:6px">Click an item for details. Outline: <span class="legend-k keep">keep</span> <span class="legend-k gun">for your guns</span> <span class="legend-k later">hold for later</span> <span class="legend-k meta">rare part or ammo</span>
           <span class="legend-k valuable">valuable</span> <span class="legend-k sell">safe to sell</span> <span class="legend-k unsure">unsure</span><br/>The small picture on an item is who to sell it to: a trader, or <span class="sale-icon flea">F</span> for the flea.</div>
       </div>

@@ -1,2 +1,4 @@
-- Fixed stash scans that missed or mixed up most items when big cases (like junk boxes) were in view.
-- If a scan can't account for a large part of your stash, the app now tells you and keeps your last good scan.
+- Opened cases are scanned too: open your ammo box (or another case), drag its window off the stash, and press your screenshot key.
+- Fixed stash scans that failed when big cases fill the top of the view.
+- More ammo stack counts are read, and similar names are told apart better.
+- Scans are faster.

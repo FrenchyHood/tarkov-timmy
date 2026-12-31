@@ -7,7 +7,8 @@
 //   4. match those labels to tarkov.dev items of that size, treating lookalike characters (8/B, 0/O/D...) as equal
 //   5. when several items share a short name (e.g. "PS" ammo in 10 calibers), compare the screenshot with
 //      each candidate's official stash icon and pick the closest
-//   6. check each item's bottom-right corner for the found-in-raid mark, and read ammo stack counts
+//   6. do the same for any opened case (its window can be anywhere)
+//   7. check each item's bottom-right corner for the found-in-raid mark, and read ammo stack counts
 const { nativeImage, BrowserWindow } = require("electron");
 const fs = require("fs");
 const path = require("path");
@@ -117,6 +118,47 @@ function detectGrid(img) {
   return { x0: fx.origin, y0: fy.origin, c, cols: 10, rows, bottom, scale: s, strength: Math.min(fx.strength, fy.strength), rowCandidates };
 }
 
+// Opened cases (ammo box, junk box, ...) float in a window with a thin gold frame, anywhere on screen. Finds
+// those frames and the item grid inside each: { box: {x0,y0,x1,y1}, grid }. Cells are as big as the stash's.
+function findWindows(img, c) {
+  const u = c / 84, gold = (x, y) => {
+    if (x < 0 || y < 0 || x >= img.w || y >= img.h) return false;
+    const i = (y * img.w + x) * 4, b = img.px[i], gr = img.px[i + 1], r = img.px[i + 2];
+    return r > 170 && gr > 140 && gr < r && r - b > 75;
+  };
+  // Share of a frame side that is gold (a pixel either way, for scaled screens).
+  const side = (x, y, len, vertical) => {
+    let n = 0;
+    for (let i = 0; i < len; i += 3) if ([-1, 0, 1].some((d) => (vertical ? gold(x + d, y + i) : gold(x + i, y + d)))) n++;
+    return n / Math.ceil(len / 3);
+  };
+  const runs = []; // long horizontal gold lines
+  for (let y = 0; y < img.h; y++) {
+    for (let x = 0; x < img.w; x++) {
+      if (!gold(x, y)) continue;
+      const from = x;
+      while (gold(x + 1, y)) x++;
+      if (x - from > 1.5 * c) runs.push({ y, x0: from, x1: x });
+    }
+  }
+  const out = [];
+  for (const t of runs) {
+    if (out.some((o) => Math.abs(o.box.y0 - t.y) < 3 && Math.abs(o.box.x0 - t.x0) < 3)) continue;
+    const b = runs.find((q) => q.y > t.y + c && Math.abs(q.x0 - t.x0) < 4 && Math.abs(q.x1 - t.x1) < 4
+      && side(t.x0, t.y, q.y - t.y, true) > 0.8 && side(t.x1, t.y, q.y - t.y, true) > 0.8);
+    if (!b) continue;
+    // Inside the frame: a title bar, then the cells. A case that scrolls has a bar on the right.
+    const left = t.x0 + 6 * u, top = t.y + 35 * u, cols = (t.x1 - 6 * u - left) / c, rows = (b.y - 7 * u - top) / c;
+    const nCols = Math.floor(cols + 0.15), nRows = Math.ceil(rows - 0.15);
+    if (nCols < 1 || nRows < 1 || cols - nCols > 0.45) continue; // some other window, not a grid of items
+    out.push({
+      box: { x0: t.x0, y0: t.y, x1: t.x1, y1: b.y },
+      grid: { x0: Math.round(left), y0: Math.round(top), c, cols: nCols, rows: nRows, bottom: Math.round(b.y - 6 * u), strength: 0 },
+    });
+  }
+  return out;
+}
+
 // ---------- 2. items ----------
 
 // How much a grid line stands out from the pixels beside it, for one cell's worth of line. In real screenshots
@@ -163,7 +205,7 @@ function snapGrid(img, g) {
 }
 
 // Every item in view: { row, col (right-most column, where its label is), w, h, cut (runs off the bottom) }.
-function findItems(img, g) {
+function findItems(img, g, hidden = () => false) {
   const c = g.c, m = Math.round(c * 0.29), rows = Math.floor((g.bottom - g.y0) / c + 0.3);
   const vCache = new Map(), hCache = new Map();
   // Border on the left side of column k (0 = the stash's own left edge), beside row r.
@@ -202,13 +244,15 @@ function findItems(img, g) {
       if (w > 7 || h > 7) continue; // not an item (the picture isn't a plain stash here)
       let art = false;
       for (let a = 0; a < h && !art; a++) for (let b = 0; b < w && !art; b++) art = busy(r + a, k - b);
+      // Anything an opened window covers can't be read.
+      for (let a = 0; a < h && art; a++) for (let b = 0; b < w && art; b++) if (hidden(r + a, k - b)) art = false;
       if (art) items.push({ row: r, col: k, w, h, cut, covered: !top });
     }
   }
   // How much of the stash no item accounts for: high means the borders were misread.
   const taken = new Set(items.flatMap((i) => Array.from({ length: i.w * i.h }, (_, n) => (i.row + Math.floor(n / i.w)) * 100 + i.col - (n % i.w))));
   let full = 0, missed = 0;
-  for (let r = 0; r < rows; r++) for (let k = 0; k < g.cols; k++) if (busy(r, k)) { full++; if (!taken.has(r * 100 + k)) missed++; }
+  for (let r = 0; r < rows; r++) for (let k = 0; k < g.cols; k++) if (!hidden(r, k) && busy(r, k)) { full++; if (!taken.has(r * 100 + k)) missed++; }
   items.missed = full ? missed / full : 0;
   return items;
 }
@@ -224,17 +268,17 @@ function fits(item, box) {
 // ---------- 3. OCR ----------
 
 let ocrWorker = null;
+const OCR_SETTINGS = {
+  tessedit_char_whitelist: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-./ ()\"'+",
+  preserve_interword_spaces: "1",
+};
 async function getOcr(cacheDir) {
   if (ocrWorker) return ocrWorker;
   const { createWorker, PSM } = require("tesseract.js");
   fs.mkdirSync(cacheDir, { recursive: true });
   // English model downloads once (~10 MB) into the app's data folder.
   ocrWorker = await createWorker("eng", 1, { cachePath: cacheDir });
-  await ocrWorker.setParameters({
-    tessedit_pageseg_mode: PSM.SINGLE_LINE,
-    tessedit_char_whitelist: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-./ ()\"'+",
-    preserve_interword_spaces: "1",
-  });
+  await ocrWorker.setParameters({ tessedit_pageseg_mode: PSM.SINGLE_LINE, ...OCR_SETTINGS });
   return ocrWorker;
 }
 
@@ -258,9 +302,30 @@ function labelStrip(img, g, row) {
   return png;
 }
 
+// Where the rows sit, from the borders between items. At the right position they stand out many times more
+// than anywhere else, even when big cases fill the top rows. Null if there's no clear winner.
+function rowsByBorders(img, g) {
+  const base = g.rowCandidates.reduce((a, y) => Math.min(a, y), g.y0), last = g.rowCandidates.reduce((a, y) => Math.max(a, y), g.y0);
+  const at = [];
+  for (let y0 = base - 4; y0 <= last + 4; y0++) {
+    let n = 0;
+    for (let y = y0 + g.c; y < g.bottom - 4; y += g.c) for (let k = 0; k < g.cols; k++) {
+      const v = [];
+      for (let x = g.x0 + k * g.c + 6; x < g.x0 + (k + 1) * g.c - 6; x += 5) v.push(lum(img, x, y) - (lum(img, x, y - 3) + lum(img, x, y + 3)) / 2);
+      n += Math.max(0, Math.min(40, median(v)));
+    }
+    at.push({ y: y0, n });
+  }
+  const best = at.reduce((a, b) => (b.n > a.n ? b : a));
+  const rival = Math.max(0, ...at.filter((a) => Math.abs(a.y - best.y) > 6 && Math.abs(a.y - best.y) < g.c - 6).map((a) => a.n));
+  return best.n > 500 && best.n > 2.5 * rival ? best.y : null;
+}
+
 // Try each candidate row position on a few rows and keep the one whose labels are real Tarkov short names.
 async function pickRows(img, g, cacheDir, byKey) {
   if (!g.rowCandidates?.length) return g;
+  const y0 = rowsByBorders(img, g);
+  if (y0 !== null) return { ...g, y0, rows: Math.max(1, Math.ceil((g.bottom - y0) / g.c)) };
   const worker = await getOcr(cacheDir);
   const tried = new Map();
   const scoreAt = async (y0) => {
@@ -570,13 +635,30 @@ async function scanStash(file, items, dataDir) {
   const g0 = detectGrid(img);
   if (!g0) return { ok: false, reason: "no-grid" };
   const g = snapGrid(img, await pickRows(img, g0, tessDir, byKey));
+  const ctx = { img, items, byKey, tessDir, dataDir, image: nativeImage.createFromPath(file) };
+  const windows = findWindows(img, g.c);
+  const over = (r, k) => windows.some(({ box }) => g.x0 + (k + 1) * g.c > box.x0 && g.x0 + k * g.c < box.x1 && g.y0 + (r + 1) * g.c > box.y0 && g.y0 + r * g.c < box.y1);
+  const main = await readGrid(ctx, g, over);
+  const cases = [];
+  for (const { box, grid } of windows) {
+    const r = await readGrid(ctx, grid.cols > 1 && grid.rows > 1 ? snapGrid(img, grid) : grid);
+    const known = r.items.filter((i) => i.id).length;
+    if (!known || known < r.items.length * 0.6 || r.missed > 0.3) continue; // a window, but not a case we can read
+    const title = await readSpot(await getOcr(tessDir), img, box.x0 + 40 * (g.c / 84), box.y0 + 4, Math.min(box.x1 - box.x0 - 130 * (g.c / 84), 6 * g.c), 26 * (g.c / 84), 70);
+    cases.push({ ...r, title: title.map((q) => q.text).join(" ").trim() });
+  }
+  return { ok: true, file: path.basename(file), at: Date.now(), ms: Date.now() - t0, ...main, cases };
+}
+
+// Reads every item in one grid: the stash, or an opened case.
+async function readGrid({ img, items, byKey, tessDir, dataDir, image }, g, hidden) {
   const rows = await ocrRows(img, g, tessDir);
   const worker = await getOcr(tessDir);
   const iconDir = path.join(dataDir, "icon-cache");
-  const shot = { image: nativeImage.createFromPath(file) };
+  const shot = { image };
 
   const labels = rows.flatMap((words, row) => groupLabels(words).map((l) => ({ row, col: Math.min(g.cols - 1, Math.max(0, Math.floor(l.x1 / g.c))), ...l })));
-  const boxes = findItems(img, g);
+  const boxes = findItems(img, g, hidden);
   const cached = new Set(fs.existsSync(iconDir) ? fs.readdirSync(iconDir).map((f) => f.replace(".png", "")) : []);
   const haveIcon = items.filter((i) => cached.has(i.id));
   const sure = [];
@@ -596,7 +678,7 @@ async function scanStash(file, items, dataDir) {
     const reads = labels.filter((l) => l.row === box.row && l.col === box.col).map((l) => l.text);
     const real = (t) => (byKey.get(clean(t)) ?? []).some((it) => fits(it, box));
     const left = g.x0 + (box.col + 1 - box.w) * g.c, top = g.y0 + box.row * g.c, u = g.c / 84;
-    if (!reads.some(real)) {
+    const lookCloser = async () => {
       for (const floor of [70, 105]) {
         const words = await readSpot(worker, img, left + 2, top + u, box.w * g.c - 3, 20 * u, floor);
         // The label ends at the item's right edge: join what's there, leave out loose bits further left.
@@ -609,8 +691,10 @@ async function scanStash(file, items, dataDir) {
         if (/[A-Za-z0-9]/.test(text)) reads.push(text);
         if (real(text)) break;
       }
-    }
-    const { cands, exact } = candidatesForBox(reads, box, byKey);
+    };
+    const looked = !reads.some(real);
+    if (looked) await lookCloser();
+    let { cands, exact } = candidatesForBox(reads, box, byKey);
     const rate = async (list) => {
       const scored = [];
       for (const k of list) {
@@ -622,6 +706,12 @@ async function scanStash(file, items, dataDir) {
     const isGun = (x) => x.item.types?.includes("gun");
     const rival = (list) => list.find((x) => family(x.item) !== family(list[0].item));
     let scored = await rate(cands.slice(0, 24));
+    // A real name that doesn't look like its item may have lost a letter ("SP7" read as "SP"): read it again.
+    if (exact && !looked && scored[0] && !isGun(scored[0]) && scored[0].icon < 0.7) {
+      await lookCloser();
+      ({ cands, exact } = candidatesForBox(reads, box, byKey));
+      scored = await rate(cands.slice(0, 24));
+    }
     let confidence = 0, how = "";
     if (scored.length) {
       const top = scored[0], other = rival(scored), margin = top.score - (other?.score ?? -1);
@@ -672,24 +762,32 @@ async function scanStash(file, items, dataDir) {
   if (!out.some((i) => i.row === 0 && i.id && i.confidence >= 0.5)) for (let n = out.length - 1; n >= 0; n--) if (out[n].row === 0) out.splice(n, 1);
   // The mark sits in the item's right-most column (where the label is), on its bottom row.
   for (const it of out) if (it.id && g.y0 + (it.row + it.bh) * g.c < img.h) it.fir = firScore(img, g, it.row, it.col, it.bh) > 0.7;
-  // Rounds in an ammo stack (or roubles in a pile), bottom-right.
-  const stacks = new Set(items.filter((i) => (i.types?.includes("ammo") && !i.types.includes("grenade")) || MONEY.has(i.id)).map((i) => i.id));
-  for (const it of out) {
-    if (!stacks.has(it.id) || g.y0 + (it.row + it.bh) * g.c > g.bottom + 4) continue;
-    const u = g.c / 84;
-    const words = await readSpot(worker, img, g.x0 + it.col * g.c + 3, g.y0 + (it.row + it.bh) * g.c - 23 * u, g.c - 5, 20 * u, 60);
-    const digits = words.filter((q) => q.x1 > g.c - 24 * u).map((q) => q.text).join("").toUpperCase().replace(/[ODQ]/g, "0").replace(/[IL|]/g, "1").replace(/S/g, "5").replace(/B/g, "8").replace(/Z/g, "2");
-    if (/^\d{1,7}$/.test(digits) && Number(digits) > 0) it.count = Number(digits);
+  // Rounds in an ammo stack (or roubles in a pile), bottom-right. Ammo packs show "50/50" and count as one.
+  const stacks = new Map(items.filter((i) => i.round || MONEY.has(i.id)).map((i) => [i.id, i.round?.[4] ?? Infinity]));
+  const counted = out.filter((it) => stacks.has(it.id) && g.y0 + (it.row + it.bh) * g.c <= g.bottom + 4);
+  const u = g.c / 84;
+  const readCount = async (it, from, floor) => {
+    const words = await readSpot(worker, img, g.x0 + it.col * g.c + from, g.y0 + (it.row + it.bh) * g.c - 23 * u, g.c - 2 * u - from, 20 * u, floor);
+    const digits = words.filter((q) => q.x1 + from > g.c - 21 * u).map((q) => q.text).join("").toUpperCase().replace(/[ODQ]/g, "0").replace(/[IL|]/g, "1").replace(/S/g, "5").replace(/B/g, "8").replace(/Z/g, "2");
+    return /^\d{1,7}$/.test(digits) && Number(digits) > 0 && Number(digits) <= stacks.get(it.id) ? Number(digits) : 0;
+  };
+  for (const it of counted) it.count = (await readCount(it, 3 * u, 60)) || undefined;
+  // No number, or a single digit (possibly half of one): a cartridge's shiny rim gets in the way. Look again
+  // without the left part, for digits only.
+  const again = counted.filter((it) => !MONEY.has(it.id) && !(it.count > 9));
+  if (again.length) {
+    await worker.setParameters({ tessedit_char_whitelist: "0123456789" });
+    for (const it of again) for (const floor of [70, 50]) {
+      const n = await readCount(it, 34 * u, floor);
+      if (n > 9 || (n && !it.count)) { it.count = n; break; }
+    }
+    await worker.setParameters(OCR_SETTINGS);
   }
 
-  // A picture of just the stash grid, for drawing the results over.
-  const crop = nativeImage.createFromPath(file).crop({ x: g.x0, y: g.y0, width: g.cols * g.c, height: Math.min(img.h - g.y0, g.rows * g.c) });
+  // A picture of just this grid, for drawing the results over.
+  const crop = image.crop({ x: g.x0, y: g.y0, width: g.cols * g.c, height: Math.min(img.h - g.y0, g.rows * g.c) });
   return {
-    ok: true,
-    file: path.basename(file),
-    at: Date.now(),
-    ms: Date.now() - t0,
-    missed: Math.round(boxes.missed * 100) / 100, // share of the stash that no item accounts for
+    missed: Math.round(boxes.missed * 100) / 100, // share of the grid that no item accounts for
     grid: { cols: g.cols, rows: g.rows, c: g.c, x0: g.x0, y0: g.y0, strength: Math.round(g.strength * 100) / 100 },
     image: `data:image/jpeg;base64,${crop.toJPEG(82).toString("base64")}`,
     items: out,
@@ -702,4 +800,4 @@ async function shutdown() {
   if (decoder && !decoder.isDestroyed()) decoder.destroy();
 }
 
-module.exports = { scanStash, detectGrid, loadImage, shutdown, getOcr, clean, fuzzyCost };
+module.exports = { scanStash, detectGrid, findWindows, loadImage, shutdown, getOcr, clean, fuzzyCost };
