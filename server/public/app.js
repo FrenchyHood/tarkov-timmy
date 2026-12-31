@@ -1656,11 +1656,13 @@ function bestSale(item) {
 }
 const saleIcon = (o, cls = "") => o.kind === "flea" ? `<span class="sale-icon flea ${cls}">F</span>`
   : o.image ? `<img class="sale-icon ${cls}" src="${esc(o.image)}" alt="" loading="lazy" />` : `<span class="sale-icon ${cls}">${esc(o.where[0])}</span>`;
+// Cases, wallets and pouches: their space is worth more than their price, so never suggest selling one.
+const isStorage = (item) => !!item.types?.includes("container");
 function saleChips(item) {
   const all = saleOptions(item);
   if (!all.length) return `<span class="sub">Can't be sold</span>`;
   return all.map((o, n) => {
-    const best = n === 0 && !o.locked && o.price > 0;
+    const best = n === 0 && !o.locked && o.price > 0 && !isStorage(item);
     const tip = o.locked ? `You can't sell this on the flea until level ${o.locked}` : o.kind === "flea" ? `Lists for about ${rub(o.list)}; ${rub(o.price)} is what's left after the flea fee` : `${o.where} pays the most of all traders`;
     return `<span class="sale ${o.kind}${best ? " best" : ""}${o.locked ? " locked" : ""}" title="${esc(tip)}">${saleIcon(o)}${best ? "Sell: " : ""}${esc(o.where)} ${rub(o.price)}${o.locked ? ` · from level ${o.locked}` : ""}</span>`;
   }).join("");
@@ -1805,12 +1807,13 @@ function itemVerdict(item) {
   // valuable or scarce, or anything you can't buy right now. The rest can be used or sold.
   const market = item.flea && !item.noFlea ? item.flea : (item.trader?.price ?? 0) * 2;
   const holdLater = !keep.length && later.length > 0 && (scarce || (laterNeedsFir && market >= RARE_PRICE));
-  const replaceable = !keep.length && later.length > 0 && !holdLater;
+  const storage = isStorage(item);
+  const replaceable = !storage && !keep.length && later.length > 0 && !holdLater;
   const replaceNote = !replaceable ? null
     : !laterNeedsFir ? "found in raid isn't required, so buy one when you need it"
     : `common enough to find again (~${rub(market)})`;
   const tags = [];
-  if (keep.length) tags.push(["keep", "Keep"]);
+  if (keep.length || storage) tags.push(["keep", storage ? "Keep: storage" : "Keep"]);
   if (forGuns.length) tags.push(["gun", mainGun ? "Your main gun" : `${meta.mine.length ? "Meta for" : goodKeep ? "Good for" : "For"} your ${forGuns.join(", ")}`]);
   if (holdLater) tags.push(["later", laterNeedsFir ? "Hold: needed found in raid later" : "Hold: needed later, hard to replace"]);
   if (ammo?.trash) tags.push(["trash", "Trash ammo"]);
@@ -1818,8 +1821,8 @@ function itemVerdict(item) {
   if (holdMeta) tags.push(["meta", ammo ? "Hold: great ammo, better than you can buy" : "Hold: meta part, hard to replace"]);
   else if (meta.guns.length && !meta.mine.length) tags.push(["replace", again.grade === "easy" ? "Meta part, easy to get again" : "Meta part, limited supply"]);
   if (replaceable) tags.push(["replace", "Needed later, easy to replace"]);
-  if (perSlot >= VALUABLE_PER_SLOT) tags.push(["valuable", "Valuable"]);
-  if (!keep.length && !later.length && !forGuns.length && !holdMeta && !ammo?.trash && sale && perSlot < JUNK_PER_SLOT) tags.push(["junk", "Low value"]);
+  if (!storage && perSlot >= VALUABLE_PER_SLOT) tags.push(["valuable", "Valuable"]);
+  if (!storage && !keep.length && !later.length && !forGuns.length && !holdMeta && !ammo?.trash && sale && perSlot < JUNK_PER_SLOT) tags.push(["junk", "Low value"]);
   if (!goodKeep && !meta.mine.length && meta.goodMine.length) tags.push(["replace", "Good part, easy to get again"]);
   const seller = ammo?.better && reacquire(ammo.better).notes[0];
   const partNote = ammo ? `${ammo.level} ammo: penetration ${ammo.pen}, damage ${ammo.damage}.${ammo.better ? ` ${ammo.better.name} is better (penetration ${ammo.better.round[0]}): ${seller}.` : ""}${ammo.pen < POOR_PEN ? " Armor stops it, so it's only for unarmored targets." : ""}`
@@ -1828,7 +1831,7 @@ function itemVerdict(item) {
     : outclassed ? `Fits your ${fits.join(", ")}, but better parts exist.`
     : item.types?.includes("suppressor") ? `${fits.length ? `Fits your ${fits.join(", ")}. ` : ""}Suppressors aren't ranked, since you fit one to be quiet.`
     : meta.judged ? "Not among the best parts for any gun." : null;
-  return { keep, later, forGuns, goodKeep, ammo, holdLater, holdMeta, replaceable, replaceNote, partNote, tags, sale, again, perSlot, slots };
+  return { keep, later, storage, forGuns, goodKeep, ammo, holdLater, holdMeta, replaceable, replaceNote, partNote, tags, sale, again, perSlot, slots };
 }
 
 function itemCard(item, extra = "") {
@@ -1914,7 +1917,7 @@ function scanItems() {
     const item = id ? d.byId.get(id) : null;
     const v = item ? itemVerdict(item) : null;
     const unsure = !fixId && (!item || it.confidence < 0.5);
-    const kind = !item ? "unknown" : v.keep.length ? "keep" : v.forGuns.length ? "gun" : v.holdLater ? "later" : v.holdMeta ? "meta" : v.tags.some(([c]) => c === "valuable") ? "valuable" : "sell";
+    const kind = !item ? "unknown" : v.keep.length || v.storage ? "keep" : v.forGuns.length ? "gun" : v.holdLater ? "later" : v.holdMeta ? "meta" : v.tags.some(([c]) => c === "valuable") ? "valuable" : "sell";
     return { ...it, id, item, v, unsure, fixed: !!fixId, kind };
   });
   // Spare copies of good parts can go. Keep the ones read for certain, and the ones that sell for least.
@@ -1942,7 +1945,7 @@ function renderScan() {
   const known = items.filter((i) => i.item);
   const count = (k) => items.filter((i) => i.kind === k).length;
   const total = known.reduce((sum, i) => sum + (i.v.sale?.price ?? 0) * (i.count ?? 1), 0);
-  // Sell list: everything not needed for quests/hideout, grouped by where it sells best.
+  // Sell list: everything not needed for quests/hideout (and no storage cases), grouped by where it sells best.
   const sell = new Map();
   for (const i of known) {
     if (i.kind === "keep" || i.kind === "later" || i.kind === "gun" || i.kind === "meta") continue;
