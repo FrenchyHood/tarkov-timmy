@@ -1,4 +1,2 @@
-- Much better stash scanning: it now measures each item and compares its picture, so names that used to be missed, mixed up or marked "unsure" are read correctly.
-- Ammo stacks are counted, and dog tags are recognised.
-- Screens that aren't your stash (like selling to a trader) no longer replace your last scan.
-- On the Stash page: which trader to sell to or whether to use the flea, how hard an item is to buy again at your level, and which parts are meta.
+- Fixed stash scans that missed or mixed up most items when big cases (like junk boxes) were in view.
+- If a scan can't account for a large part of your stash, the app now tells you and keeps your last good scan.

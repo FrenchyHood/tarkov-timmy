@@ -43,11 +43,12 @@ function detectGrid(img) {
   for (let y = ry0; y < ry1; y += 2) for (let x = rx0; x < rx1; x++) gx[x - rx0] += Math.abs(lum(img, x, y) - lum(img, x - 1, y));
   for (let x = rx0; x < rx1; x += 2) for (let y = ry0; y < ry1; y++) gy[y - ry0] += Math.abs(lum(img, x, y) - lum(img, x, y - 1));
 
-  // Best period near the expected cell size, then the offset nearest the expected origin.
+  // For each cell size near the expected one: the best offset near the expected origin.
   const fit = (prof, start, expectOrigin) => {
     const mean = prof.reduce((a, b) => a + b, 0) / prof.length;
-    let best = null;
-    for (let T = c0 - 2; T <= c0 + 2; T++) {
+    return [-2, -1, 0, 1, 2].map((d) => {
+      const T = c0 + d;
+      let best = null;
       for (let off = 0; off < T; off++) {
         let sum = 0, n = 0;
         for (let i = off; i < prof.length; i += T) { sum += prof[i] + (prof[i + 1] ?? 0); n++; }
@@ -59,12 +60,16 @@ function detectGrid(img) {
         const score = strength - Math.abs(origin - expectOrigin) / T * 0.3;
         if (!best || score > best.score) best = { T, origin, strength, score };
       }
-    }
-    return best;
+      return best;
+    });
   };
-  const fx = fit(gx, rx0, expect.x0), fy = fit(gy, ry0, expect.y0);
-  if (!fx || !fy || fx.strength < 1.3 || fy.strength < 1.3) return null; // no grid here: not a stash screenshot
-  const c = Math.round((fx.T + fy.T) / 2);
+  // Cells are square, so columns and rows vote on one size together. (Big cases hide enough row lines that
+  // the rows alone can't tell 84 px from 85, and being 1 px off drifts a whole label by the bottom row.)
+  const xs = fit(gx, rx0, expect.x0), ys = fit(gy, ry0, expect.y0);
+  const size = xs.map((f, n) => f.score + ys[n].score).reduce((b, v, n, all) => (v > all[b] ? n : b), 0);
+  const fx = xs[size], fy = ys[size];
+  if (fx.strength < 1.3 || fy.strength < 1.3) return null; // no grid here: not a stash screenshot
+  const c = fx.T;
   const bottom = Math.min(img.h - 2, uiY + 949 * s);
   // Candidate row positions. In a scrolled stash the edges of big items (armour, backpacks) can out-vote the
   // real grid lines, so we collect a few plausible positions here and let the OCR pick (see pickRows):
@@ -200,6 +205,11 @@ function findItems(img, g) {
       if (art) items.push({ row: r, col: k, w, h, cut, covered: !top });
     }
   }
+  // How much of the stash no item accounts for: high means the borders were misread.
+  const taken = new Set(items.flatMap((i) => Array.from({ length: i.w * i.h }, (_, n) => (i.row + Math.floor(n / i.w)) * 100 + i.col - (n % i.w))));
+  let full = 0, missed = 0;
+  for (let r = 0; r < rows; r++) for (let k = 0; k < g.cols; k++) if (busy(r, k)) { full++; if (!taken.has(r * 100 + k)) missed++; }
+  items.missed = full ? missed / full : 0;
   return items;
 }
 
@@ -679,6 +689,7 @@ async function scanStash(file, items, dataDir) {
     file: path.basename(file),
     at: Date.now(),
     ms: Date.now() - t0,
+    missed: Math.round(boxes.missed * 100) / 100, // share of the stash that no item accounts for
     grid: { cols: g.cols, rows: g.rows, c: g.c, x0: g.x0, y0: g.y0, strength: Math.round(g.strength * 100) / 100 },
     image: `data:image/jpeg;base64,${crop.toJPEG(82).toString("base64")}`,
     items: out,
