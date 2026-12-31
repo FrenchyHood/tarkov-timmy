@@ -259,6 +259,12 @@ export async function loadItems(mode = "regular") {
   // (follow these from a gun to find every attachment for it), and which ammo each gun takes.
   const index = new Map(items.map((it, n) => [it.id, n]));
   const slots = {}, ammo = {};
+  // Ammo packs (boxes): which round is inside, so a pack is judged like its rounds.
+  for (const raw of Object.values(itemsData.items)) {
+    const [inside, ...rest] = raw.containsItems ?? [];
+    const pack = items[index.get(raw.id)], r = index.get(inside?.item);
+    if (pack && !rest.length && items[r]?.round) pack.pack = r;
+  }
   for (const raw of Object.values(itemsData.items)) {
     const n = index.get(raw.id);
     if (n === undefined) continue;

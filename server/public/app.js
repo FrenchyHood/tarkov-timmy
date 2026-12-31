@@ -1570,6 +1570,7 @@ function gunGear() {
     while (queue.length) for (const c of d.compat?.slots[queue.shift()] ?? []) if (!seen.has(c)) { seen.add(c); queue.push(c); add(c, gunName); }
     for (const n of d.compat?.ammo[g] ?? []) add(n, gunName);
   }
+  for (const i of d.items) if (i.pack !== undefined && gear.has(d.items[i.pack].id)) gear.set(i.id, gear.get(d.items[i.pack].id));
   return (stash.gunGear = gear);
 }
 
@@ -1689,6 +1690,7 @@ function metaInfo(item) {
 const POOR_PEN = 20, GREAT_PEN = 40;
 const NOT_BY_PEN = new Set(["Caliber12g", "Caliber20g", "Caliber23x75", "Caliber40x46", "Caliber40mmRU", "Caliber26x75", "Caliber20x1mm"]);
 function ammoInfo(item) {
+  if (item.pack !== undefined) item = stash.data.items[item.pack]; // a box of ammo is as good as its rounds
   if (!item.round || NOT_BY_PEN.has(item.round[3])) return null;
   const d = stash.data, [pen, damage, , caliber] = item.round;
   // The best round of this caliber I can simply buy right now.
@@ -1952,7 +1954,7 @@ function renderScan() {
     g.items.set(i.item.id, e);
     sell.set(b.where, g);
   }
-  const isTrash = (i) => i.v?.ammo?.trash && i.kind === "sell";
+  const isTrash = (i) => i.v?.ammo?.trash && i.kind === "sell" && !i.unsure; // never on a guess
   const trash = known.filter(isTrash);
   if (!sell.has(stash.sellTo) && !(stash.sellTo === TRASH && trash.length)) stash.sellTo = null;
   const sel = items[stash.selected] ?? null;
