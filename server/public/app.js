@@ -1678,6 +1678,8 @@ function metaInfo(item) {
     mine: guns.filter((g) => stash.guns.includes(g.id)).map(name),
     guns: [...new Set(guns.map(name))],
     judged: d.judged.has(n),
+    // Not the best, but close to it for one of my guns.
+    goodMine: (d.compat?.good?.[n] ?? []).map((g) => d.items[g]).filter((g) => g && stash.guns.includes(g.id)).map(name),
   };
 }
 
@@ -1699,7 +1701,7 @@ function gunsBar() {
     <span class="bar-gap"></span><span class="sub">My main guns:</span>${chips || `<span class="sub">none yet</span>`}
     <input id="gun-search" class="search" placeholder="Add a gun (e.g. M4A1)…" autocomplete="off" spellcheck="false" />
     <div id="gun-results" class="gun-results"></div>
-    <div class="sub gun-hint">${stash.me.level ? "" : `<b>Set your level</b> so prices and "hard to replace" match what you can buy and sell${floor > 1 ? ` (your quests say at least ${floor})` : ""}. `}Ammo, sights and magazines for your guns, and the best parts for them, get a purple tag and stay off the sell list.</div></div>`;
+    <div class="sub gun-hint">${stash.me.level ? "" : `<b>Set your level</b> so prices and "hard to replace" match what you can buy and sell${floor > 1 ? ` (your quests say at least ${floor})` : ""}. `}Ammo, sights, magazines and suppressors for your guns, and the best parts for them, get a purple tag and stay off the sell list. So do good parts you can't easily buy back yet (two of each).</div></div>`;
 }
 function wireGunsBar(rerender) {
   for (const b of document.querySelectorAll("[data-ungun]")) b.onclick = () => { setGuns(stash.guns.filter((g) => g !== b.dataset.ungun)); rerender(); };
@@ -1768,7 +1770,9 @@ function itemVerdict(item) {
   const meta = metaInfo(item);
   // Kept for my guns: the best parts, plus ammo, sights, magazines and the like, which stats can't rank.
   const mainGun = stash.guns.includes(item.id);
-  const forGuns = mainGun ? [item.short || item.name] : meta.mine.length ? meta.mine : meta.judged ? [] : fits;
+  // A good part that isn't the best is kept only while I couldn't easily buy it back.
+  const goodKeep = !mainGun && !meta.mine.length && meta.judged && meta.goodMine.length > 0 && again.grade !== "easy";
+  const forGuns = mainGun ? [item.short || item.name] : meta.mine.length ? meta.mine : goodKeep ? meta.goodMine : meta.judged ? [] : fits;
   const outclassed = fits.length && meta.judged && !meta.mine.length; // fits, but there are better parts
   // Best parts for other guns are worth a slot only if you couldn't just buy them back.
   const holdMeta = !forGuns.length && meta.guns.length > 0 && scarce;
@@ -1782,17 +1786,20 @@ function itemVerdict(item) {
     : `common enough to find again (~${rub(market)})`;
   const tags = [];
   if (keep.length) tags.push(["keep", "Keep"]);
-  if (forGuns.length) tags.push(["gun", mainGun ? "Your main gun" : `${meta.mine.length ? "Meta for" : "For"} your ${forGuns.join(", ")}`]);
+  if (forGuns.length) tags.push(["gun", mainGun ? "Your main gun" : `${meta.mine.length ? "Meta for" : goodKeep ? "Good for" : "For"} your ${forGuns.join(", ")}`]);
   if (holdLater) tags.push(["later", laterNeedsFir ? "Hold: needed found in raid later" : "Hold: needed later, hard to replace"]);
   if (holdMeta) tags.push(["meta", "Hold: meta part, hard to replace"]);
   else if (meta.guns.length && !meta.mine.length) tags.push(["replace", again.grade === "easy" ? "Meta part, easy to get again" : "Meta part, limited supply"]);
   if (replaceable) tags.push(["replace", "Needed later, easy to replace"]);
   if (perSlot >= VALUABLE_PER_SLOT) tags.push(["valuable", "Valuable"]);
   if (!keep.length && !later.length && !forGuns.length && !holdMeta && sale && perSlot < JUNK_PER_SLOT) tags.push(["junk", "Low value"]);
-  const partNote = meta.guns.length ? `Among the best parts for ${meta.guns.slice(0, 5).join(", ")}${meta.guns.length > 5 ? ` and ${meta.guns.length - 5} more guns` : ""}.`
+  if (!goodKeep && !meta.mine.length && meta.goodMine.length) tags.push(["replace", "Good part, easy to get again"]);
+  const partNote = goodKeep ? `Close to the best for your ${meta.goodMine.join(", ")}, and not easy to buy back at your level.`
+    : meta.guns.length ? `Among the best parts for ${meta.guns.slice(0, 5).join(", ")}${meta.guns.length > 5 ? ` and ${meta.guns.length - 5} more guns` : ""}.`
     : outclassed ? `Fits your ${fits.join(", ")}, but better parts exist.`
+    : item.types?.includes("suppressor") ? `${fits.length ? `Fits your ${fits.join(", ")}. ` : ""}Suppressors aren't ranked, since you fit one to be quiet.`
     : meta.judged ? "Not among the best parts for any gun." : null;
-  return { keep, later, forGuns, holdLater, holdMeta, replaceable, replaceNote, partNote, tags, sale, again, perSlot, slots };
+  return { keep, later, forGuns, goodKeep, holdLater, holdMeta, replaceable, replaceNote, partNote, tags, sale, again, perSlot, slots };
 }
 
 function itemCard(item, extra = "") {
@@ -1863,9 +1870,12 @@ function savedFix(it) {
   return item && (item.types?.includes("gun") ? it.bw >= 2 : item.w * item.h === it.bw * it.bh) ? id : undefined;
 }
 
+const KEEP_COPIES = 2; // of a good (not best) part; colour versions count as the same part
+const partFamily = (item) => item.name.replace(/\s*\([^)]*\)\s*$/, "");
+
 function scanItems() {
   const d = stash.data, s = stash.scan;
-  return (s?.items ?? []).map((it) => {
+  const items = (s?.items ?? []).map((it) => {
     const fixId = savedFix(it);
     const id = fixId ?? it.id;
     const item = id ? d.byId.get(id) : null;
@@ -1874,6 +1884,14 @@ function scanItems() {
     const kind = !item ? "unknown" : v.keep.length ? "keep" : v.forGuns.length ? "gun" : v.holdLater ? "later" : v.holdMeta ? "meta" : v.tags.some(([c]) => c === "valuable") ? "valuable" : "sell";
     return { ...it, id, item, v, unsure, fixed: !!fixId, kind };
   });
+  // Spare copies of good parts can go. Keep the ones read for certain, and the ones that sell for least.
+  const copies = new Map();
+  for (const i of items) if (i.kind === "gun" && i.v.goodKeep) copies.set(partFamily(i.item), [...(copies.get(partFamily(i.item)) ?? []), i]);
+  for (const same of copies.values()) {
+    same.sort((a, b) => a.unsure - b.unsure || (a.v.sale?.price ?? 0) - (b.v.sale?.price ?? 0));
+    for (const i of same.slice(KEEP_COPIES)) { i.kind = "sell"; i.spare = same.length; }
+  }
+  return items;
 }
 
 function renderScan() {
@@ -1966,6 +1984,7 @@ function scanDetail(i) {
   return `
     <div class="section-title">Selected · label read as “${esc(i.label)}”${i.fixed ? " · corrected by you" : ""}</div>
     ${i.item ? itemCard(i.item, i.fir ? ` <span class="verdict fir">✓ found in raid</span>` : "") : `<div class="hint">Couldn't recognise this one.</div>`}
+    ${i.spare ? `<div class="hint">Spare copy: you have ${i.spare} of these in this picture (any colour), so this one can go. Two are kept.</div>` : ""}
     ${firNote}
     <div class="scan-fix">
       <div class="sub">${i.unsure ? "Not sure about this one." : "Wrong item?"} Pick the right one${alts.length ? "" : " by searching"}:</div>

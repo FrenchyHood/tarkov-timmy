@@ -4,7 +4,8 @@
 // Two builds per gun, because people build both ways: lowest recoil, and a balance of recoil and ergonomics.
 // Parts almost as good as the best count too, so colour versions and close rivals aren't called junk.
 // Parts that block each other are respected when they're mounted side by side (e.g. a mini stock and a full
-// stock on one buffer tube). Not judged: sights, magazines, lights and lasers (taste and capacity, not stats).
+// stock on one buffer tube). Not judged: sights, magazines, lights and lasers (taste and capacity, not stats),
+// and suppressors with the parts they mount on (you fit those to be quiet; on recoil a plain brake always wins).
 
 const GOALS = [
   { recoil: 1, ergo: 0.15 }, // lowest recoil
@@ -12,10 +13,12 @@ const GOALS = [
 ];
 const DEPTH = 7; // longest useful chain of parts on parts
 const NEAR = 0.4; // "almost as good" for a whole chain of parts, in points of recoil
+const GOOD = 3; // still a good part: worth keeping while you can't easily buy it or something better
 const USEFUL = 0.7; // a part that adds less than this itself (adapters, bare mounts) is not worth calling meta
 const SKIP = /scope|sight|magazine|tactical|flashlight|laser|charge|cartridge|patron|camora|launcher|bipod/i;
 
 // raws: tarkov.dev items; index: item id -> number. Returns { meta: { partNumber: [gunNumber, ...] },
+// good: the same for parts within GOOD points of the best (and not meta for that gun),
 // judged: [partNumber, ...] } where judged = every part this could have an opinion on (so the rest isn't called bad).
 export function metaParts(raws, index) {
   const blocks = new Map(); // number -> Set of numbers it can't be combined with
@@ -27,12 +30,12 @@ export function metaParts(raws, index) {
     for (const id of raw.conflictingItems ?? []) if (index.has(id)) { block(n, index.get(id)); block(index.get(id), n); }
     const slots = (raw.properties?.slots ?? [])
       .filter((s) => !SKIP.test(s.nameId ?? ""))
-      .map((s) => ({ required: !!s.required, options: (s.filters?.allowedItems ?? []).map((id) => index.get(id)).filter((x) => x !== undefined) }))
+      .map((s) => ({ muzzle: /muzzle/i.test(s.nameId ?? ""), required: !!s.required, options: (s.filters?.allowedItems ?? []).map((id) => index.get(id)).filter((x) => x !== undefined) }))
       .filter((s) => s.options.length);
-    parts.set(n, { gun: !!raw.types?.includes("gun"), recoil: raw.recoilModifier ?? 0, ergo: raw.ergonomicsModifier ?? 0, slots });
+    parts.set(n, { gun: !!raw.types?.includes("gun"), quiet: !!raw.types?.includes("suppressor"), recoil: raw.recoilModifier ?? 0, ergo: raw.ergonomicsModifier ?? 0, slots });
   }
 
-  const meta = {};
+  const meta = {}, good = {};
   for (const goal of GOALS) {
     const own = (p) => (p.gun ? 0 : -p.recoil * goal.recoil + p.ergo * goal.ergo);
     // value[n] = how much part n adds with the best parts on it. Each pass allows one more part in the chain.
@@ -78,7 +81,7 @@ export function metaParts(raws, index) {
             const v = value.get(o);
             if (v === undefined || !(v > 0) || tops[i].score - v > 60) continue;
             const cost = top - total(p.slots, value, tops, i, o);
-            if (cost <= NEAR) out.push([o, cost]);
+            if (cost <= GOOD) out.push([o, cost]);
           }
         });
         costs.set(n, out);
@@ -88,7 +91,7 @@ export function metaParts(raws, index) {
     for (const [g, gun] of parts) {
       if (!gun.gun) continue;
       // slack = how much worse than the very best build this branch may still be
-      const slack = new Map([[g, NEAR]]), queue = [g];
+      const slack = new Map([[g, GOOD]]), queue = [g];
       while (queue.length) {
         const from = queue.shift(), left = slack.get(from);
         for (const [o, cost] of optionsOf(from)) {
@@ -96,15 +99,19 @@ export function metaParts(raws, index) {
           if (rest < 0 || rest <= (slack.get(o) ?? -1)) continue;
           slack.set(o, rest);
           queue.push(o);
-          if (own(parts.get(o)) >= USEFUL) (meta[o] ??= new Set()).add(g);
+          if (own(parts.get(o)) >= USEFUL) ((GOOD - rest <= NEAR ? meta : good)[o] ??= new Set()).add(g);
         }
       }
     }
   }
   const fitted = new Set([...parts.values()].flatMap((p) => p.slots.flatMap((s) => s.options)));
+  const onMuzzle = new Set([...parts.values()].flatMap((p) => p.slots.filter((s) => s.muzzle).flatMap((s) => s.options)));
   const judged = [...fitted].filter((n) => {
     const p = parts.get(n);
+    if (p?.quiet || (onMuzzle.has(n) && p?.slots.some((s) => s.options.some((o) => parts.get(o)?.quiet)))) return false;
     return p && !p.gun && GOALS.some((goal) => -p.recoil * goal.recoil + p.ergo * goal.ergo >= USEFUL);
   });
-  return { meta: Object.fromEntries(Object.entries(meta).map(([n, guns]) => [n, [...guns]])), judged };
+  const lists = (o) => Object.fromEntries(Object.entries(o).map(([n, guns]) => [n, [...guns]]).filter(([, guns]) => guns.length));
+  for (const [n, guns] of Object.entries(good)) for (const g of meta[n] ?? []) guns.delete(g);
+  return { meta: lists(meta), good: lists(good), judged };
 }

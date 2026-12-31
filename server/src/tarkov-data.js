@@ -223,7 +223,7 @@ export async function loadItems(mode = "regular") {
         buy: (i.buyFromTrader ?? []).filter((b) => traderNo.has(b.trader)).map((b) => [traderNo.get(b.trader), b.priceRUB, b.minTraderLevel ?? 1, b.taskUnlock ?? 0]).sort((a, b) => a[1] - b[1]),
         barter: bartersFor[i.id], // [trader number, loyalty level, task]
         craft: craftsFor[i.id], // [hideout station id, level]
-        types: (i.types ?? []).filter((t) => ["barter", "keys", "ammo", "meds", "provisions", "gun", "mods", "armor", "rig", "backpack", "container", "headphones", "glasses", "helmet", "wearable", "grenade"].includes(t)),
+        types: (i.types ?? []).filter((t) => ["barter", "keys", "ammo", "meds", "provisions", "gun", "mods", "armor", "rig", "backpack", "container", "headphones", "glasses", "helmet", "wearable", "grenade", "suppressor"].includes(t)),
         icon: i.iconLink ?? null,
         grid: i.gridImageLink ?? null, // full-size stash icon, used by the desktop app's stash scanner
         wiki: i.wikiLink ?? null,
