@@ -1,3 +1,4 @@
-- PvE support: bosses, spawn odds, quests and prices now come from PvE when you play that character.
-- The app now notices every raid ending. Before, it missed most of them, so a stash screenshot taken between raids could be ignored.
-- Every map is recognised as soon as it starts loading.
+- Much better stash scanning: it now measures each item and compares its picture, so names that used to be missed, mixed up or marked "unsure" are read correctly.
+- Ammo stacks are counted, and dog tags are recognised.
+- Screens that aren't your stash (like selling to a trader) no longer replace your last scan.
+- On the Stash page: which trader to sell to or whether to use the flea, how hard an item is to buy again at your level, and which parts are meta.

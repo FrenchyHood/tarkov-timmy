@@ -1,11 +1,13 @@
 // Stash scanner: reads items off a screenshot of the Tarkov stash. Nothing touches the game; it only looks
 // at the screenshot Tarkov saved. Steps:
 //   1. find the stash grid (its position is fixed relative to the screen size, then fine-tuned)
-//   2. OCR the strip at the top of every grid row, where each item prints its short name (top-right)
-//   3. match those labels to tarkov.dev items, treating lookalike characters (8/B, 0/O/D...) as equal
-//   4. when several items share a short name (e.g. "PS" ammo in 10 calibers), compare the screenshot with
-//      each candidate's official stash icon and pick the closest; guns with attachments get a size rule
-//   5. check each item's bottom-right corner for the found-in-raid mark
+//   2. follow the border lines between items to get every item's exact place and size
+//   3. OCR the strip at the top of every grid row, where each item prints its short name (top-right); items
+//      whose name wasn't read cleanly get a second, closer look
+//   4. match those labels to tarkov.dev items of that size, treating lookalike characters (8/B, 0/O/D...) as equal
+//   5. when several items share a short name (e.g. "PS" ammo in 10 calibers), compare the screenshot with
+//      each candidate's official stash icon and pick the closest
+//   6. check each item's bottom-right corner for the found-in-raid mark, and read ammo stack counts
 const { nativeImage, BrowserWindow } = require("electron");
 const fs = require("fs");
 const path = require("path");
@@ -110,7 +112,106 @@ function detectGrid(img) {
   return { x0: fx.origin, y0: fy.origin, c, cols: 10, rows, bottom, scale: s, strength: Math.min(fx.strength, fy.strength), rowCandidates };
 }
 
-// ---------- 2. OCR ----------
+// ---------- 2. items ----------
+
+// How much a grid line stands out from the pixels beside it, for one cell's worth of line. In real screenshots
+// borders between items score 24+, while the faint lines inside a big item stay under 12.
+const BORDER = 18;
+function median(a) {
+  a.sort((x, y) => x - y);
+  return a[a.length >> 1];
+}
+function lineContrast(img, x, y, len, vertical) {
+  let best = -99;
+  for (let d = -2; d <= 2; d++) {
+    const v = [];
+    for (let i = 0; i < len; i += 2) {
+      const px = vertical ? x + d : x + i, py = vertical ? y + i : y + d;
+      const [ax, ay, bx, by] = vertical ? [px - 3, py, px + 3, py] : [px, py - 3, px, py + 3];
+      if (ax < 0 || ay < 0 || bx >= img.w || by >= img.h) continue;
+      v.push(lum(img, px, py) - (lum(img, ax, ay) + lum(img, bx, by)) / 2);
+    }
+    if (v.length > 5) best = Math.max(best, median(v));
+  }
+  return best;
+}
+
+// The grid position is good enough to read labels but can be a few pixels off: line it up with the borders.
+function snapGrid(img, g) {
+  const c = g.c, rows = Math.floor((g.bottom - g.y0) / c);
+  const count = (dx, dy, vertical) => {
+    let n = 0;
+    for (let r = 1; r < rows; r++) for (let k = 1; k < g.cols; k++) {
+      const x = g.x0 + dx + k * c, y = g.y0 + dy + r * c;
+      const v = [];
+      for (let i = 26; i < c - 6; i += 5) {
+        const px = vertical ? x : x + i, py = vertical ? y + i : y;
+        const [ax, ay, bx, by] = vertical ? [px - 3, py, px + 3, py] : [px, py - 3, px, py + 3];
+        if (bx < img.w && by < img.h) v.push(lum(img, px, py) - (lum(img, ax, ay) + lum(img, bx, by)) / 2);
+      }
+      if (v.length > 5) n += Math.max(0, Math.min(40, median(v)));
+    }
+    return n;
+  };
+  const pick = (f) => { let best = 0, top = f(0) * 1.02; for (let d = -6; d <= 6; d++) { const v = f(d); if (v > top) { top = v; best = d; } } return best; };
+  return { ...g, x0: g.x0 + pick((d) => count(d, 0, true)), y0: g.y0 + pick((d) => count(0, d, false)) };
+}
+
+// Every item in view: { row, col (right-most column, where its label is), w, h, cut (runs off the bottom) }.
+function findItems(img, g) {
+  const c = g.c, m = Math.round(c * 0.29), rows = Math.floor((g.bottom - g.y0) / c + 0.3);
+  const vCache = new Map(), hCache = new Map();
+  // Border on the left side of column k (0 = the stash's own left edge), beside row r.
+  const vEdge = (k, r) => {
+    if (k <= 0 || k >= g.cols) return true;
+    const key = k * 100 + r;
+    if (!vCache.has(key)) vCache.set(key, lineContrast(img, g.x0 + k * c, g.y0 + r * c + m, Math.min(c - m - 4, g.bottom - (g.y0 + r * c + m)), true) >= BORDER);
+    return vCache.get(key);
+  };
+  // Border on top of row r, above column k.
+  const hEdge = (r, k) => {
+    const key = r * 100 + k;
+    if (!hCache.has(key)) hCache.set(key, lineContrast(img, g.x0 + k * c + 5, g.y0 + r * c, c - 10, false) >= BORDER);
+    return hCache.get(key);
+  };
+  // Empty cells are dark and flat; anything with art in it isn't.
+  const busy = (r, k) => {
+    let n = 0, sum = 0, sq = 0;
+    for (let y = g.y0 + r * c + m; y < Math.min(g.y0 + (r + 1) * c - 6, g.bottom); y += 3) for (let x = g.x0 + k * c + 6; x < g.x0 + (k + 1) * c - 6; x += 3) {
+      const v = lum(img, x, y); n++; sum += v; sq += v * v;
+    }
+    return n > 20 && Math.sqrt(Math.max(0, sq / n - (sum / n) ** 2)) > 5;
+  };
+  const items = [];
+  for (let r = 0; r < rows; r++) {
+    for (let k = 0; k < g.cols; k++) {
+      // An item's top-right cell: a border on top and on the right.
+      // (In the top row a pop-up can hide the border; such items count only if they turn out recognisable.)
+      const top = hEdge(r, k);
+      if ((!top && r > 0) || !vEdge(k + 1, r)) continue;
+      let w = 1;
+      while (k - w >= 0 && !vEdge(k - w + 1, r) && (hEdge(r, k - w) || !top)) w++;
+      let h = 1;
+      while (r + h < rows && !hEdge(r + h, k)) h++;
+      const cut = r + h >= rows;
+      if (w > 7 || h > 7) continue; // not an item (the picture isn't a plain stash here)
+      let art = false;
+      for (let a = 0; a < h && !art; a++) for (let b = 0; b < w && !art; b++) art = busy(r + a, k - b);
+      if (art) items.push({ row: r, col: k, w, h, cut, covered: !top });
+    }
+  }
+  return items;
+}
+
+// Could this item look this big? Guns grow and shrink with their attachments; everything else has a fixed
+// size, possibly turned on its side.
+function fits(item, box) {
+  const ok = (w, h) => w === box.w && (box.cut ? h >= box.h : h === box.h);
+  if (item.types?.includes("gun")) return box.w * box.h >= 2 && (box.w >= 2 || box.h >= 2) && Math.max(box.w, box.h) >= Math.max(item.w, item.h) - 2;
+  return ok(item.w, item.h) || ok(item.h, item.w);
+}
+
+// ---------- 3. OCR ----------
 
 let ocrWorker = null;
 async function getOcr(cacheDir) {
@@ -193,7 +294,7 @@ async function ocrRows(img, g, cacheDir) {
   return rows;
 }
 
-// ---------- 3. matching ----------
+// ---------- 4. matching ----------
 
 // Edit distance where swapping lookalike characters is only a fraction of a mistake. Tarkov's label font
 // makes 0/8/B/E/6 easy to confuse (M600U was read as "MBEBBU"), so those cost little.
@@ -237,6 +338,9 @@ function candidatesFor(label, byKey) {
   // Reading an exact, real short name is strong evidence: only items with that name compete (otherwise a
   // look-alike name like MP9 could win on a lucky picture match). Near-misses only when nothing is exact.
   if (byKey.has(n)) return byKey.get(n).map((item) => ({ item, cost: 0 }));
+  return nearNames(n, byKey);
+}
+function nearNames(n, byKey) {
   const limit = n.length <= 2 ? 0.25 : n.length === 3 ? 0.5 : n.length <= 5 ? 1.4 : 2.2;
   const hits = [];
   for (const [k, items] of byKey) {
@@ -254,8 +358,39 @@ function candidatesFor(label, byKey) {
   }
   if (!hits.length) return [];
   const best = Math.min(...hits.map((h) => h.cost));
-  return hits.filter((h) => h.cost <= best + 0.8).sort((a, b) => a.cost - b.cost).slice(0, 15);
+  return hits.filter((h) => h.cost <= best + 0.8).sort((a, b) => a.cost - b.cost);
 }
+
+// The same for one item, using everything read for it and its size on screen.
+function candidatesForBox(reads, box, byKey) {
+  const best = new Map();
+  let exact = false;
+  for (const t of reads) {
+    const hits = candidatesFor(t, byKey).filter((h) => fits(h.item, box));
+    exact ||= hits.some((h) => h.cost === 0);
+    for (const h of hits) if (!best.has(h.item) || best.get(h.item) > h.cost) best.set(h.item, h.cost);
+    // Exact name, wrong size: probably a misread, so near-misses of the right size count after all.
+    if (!hits.length && byKey.has(clean(t))) for (const h of nearNames(clean(t), byKey)) if (fits(h.item, box) && !best.has(h.item)) best.set(h.item, h.cost);
+  }
+  let cands = [...best].map(([item, cost]) => ({ item, cost })).sort((a, b) => a.cost - b.cost);
+  if (exact) cands = cands.filter((k) => k.cost === 0);
+  return { cands, exact };
+}
+// Items of this size, closest names first, however bad the match.
+function similarNames(n, byKey, box) {
+  if (!n) return [];
+  const hits = [];
+  for (const [k, items] of byKey) {
+    if (Math.abs(k.length - n.length) > 4) continue;
+    const cost = Math.min(fuzzyCost(n, k), n.length > k.length ? fuzzyCost(n.slice(-k.length), k) + 0.2 : 99);
+    if (cost <= Math.max(1.6, k.length * 0.6)) for (const item of items) if (fits(item, box)) hits.push({ item, cost });
+  }
+  return hits.sort((a, b) => a.cost - b.cost).slice(0, 25);
+}
+// "AR-15 Magpul MOE grip (FDE)" and "(Black)" are one family.
+const DOGTAG = /^(Double |Marked )?dogtag\b/i; // labelled with the dead player's name, so the picture has to do
+const family = (item) => DOGTAG.test(item.name) ? "dogtag" : item.name.replace(/\s*\([^)]*\)\s*$/, "");
+const MONEY = new Set(["5449016a4bdc2d6f028b456f", "5696686a4bdc2da3298b456a", "569668774bdc2da2298b4568"]);
 
 // Words close together are one label ("Alu" + "splint"); drop icon noise the OCR picks up as letters.
 function groupLabels(words) {
@@ -275,7 +410,7 @@ function groupLabels(words) {
   return labels;
 }
 
-// ---------- 4. icons ----------
+// ---------- 5. icons ----------
 
 let decoder = null;
 // WebP icons are decoded by a hidden Chromium window (Electron's nativeImage only reads PNG/JPEG),
@@ -305,36 +440,89 @@ async function iconImage(item, cacheDir) {
   return nativeImage.createFromPath(file);
 }
 
-// Correlation between a candidate's icon and the screenshot area it would cover (label = its top-right).
-async function iconScore(img, g, item, row, col, cacheDir) {
-  const right = g.x0 + (col + 1) * g.c, top = g.y0 + row * g.c;
-  const w = item.w * g.c, h = item.h * g.c, left = right - w;
-  if (left < g.x0 - 2 || top + h > img.h) return -1;
-  const icon = await iconImage(item, cacheDir).catch(() => null);
-  if (!icon) return -1;
-  // Compare at 1/3 scale for speed; skip the label strip and the count corner, which icons don't have.
-  const k = 3, sw = Math.floor(w / k), sh = Math.floor(h / k);
-  const ref = icon.resize({ width: sw, height: sh, quality: "good" }).toBitmap();
-  let sa = 0, sb = 0, n = 0;
-  const A = [], B = [];
-  for (let y = 0; y < sh; y++) {
-    for (let x = 0; x < sw; x++) {
-      if (y * k < 22 * g.c / 84) continue;
-      if (y * k > h - 20 * g.c / 84 && x * k > w - 40 * g.c / 84) continue;
-      for (let ch = 0; ch < 3; ch++) {
-        const a = img.px[((top + y * k) * img.w + left + x * k) * 4 + ch];
-        const b = ref[(y * sw + x) * 4 + ch];
-        A.push(a); B.push(b); sa += a; sb += b; n++;
+// Correlation between a candidate's icon and the item in the screenshot. Both are shrunk the same way, and
+// the icon may sit a pixel or two off. The label, the counter and the corner marks are left out.
+async function iconScore(shot, g, item, box, cacheDir) {
+  const k = 2.5, turned = !item.types?.includes("gun") && item.w !== box.w && item.h === box.w;
+  const iw = turned ? item.h : item.w, ih = turned ? item.w : item.h;
+  const w = iw * g.c, h = Math.min(ih, box.h) * g.c;
+  const left = g.x0 + (box.col + 1) * g.c - w + (shot.dx ?? 0), top = g.y0 + box.row * g.c + (shot.dy ?? 0);
+  if (left < 0 || top < 0) return -1;
+  const sw = Math.round(w / k), sh = Math.round(h / k);
+  const key = `${left},${top},${w},${h}`;
+  shot.crops ??= new Map();
+  if (!shot.crops.has(key)) shot.crops.set(key, shot.image.crop({ x: left, y: top, width: w, height: h }).resize({ width: sw, height: sh, quality: "good" }).toBitmap());
+  const A = shot.crops.get(key);
+  if (A.length < sw * sh * 4) return -1;
+  const fw = Math.round((item.w * g.c) / k), fh = Math.round((item.h * g.c) / k);
+  shot.icons ??= new Map();
+  const iconKey = `${item.id},${fw},${fh}`;
+  if (!shot.icons.has(iconKey)) {
+    const icon = await iconImage(item, cacheDir).catch(() => null);
+    shot.icons.set(iconKey, icon && !icon.isEmpty() ? icon.resize({ width: fw, height: fh, quality: "good" }).toBitmap() : null);
+  }
+  const raw = shot.icons.get(iconKey);
+  if (!raw) return -1;
+  const u = g.c / 84 / k; // one 1440p pixel at this scale
+  const at = turned ? (x, y, dir) => (dir ? (x * fw + (fw - 1 - y)) : ((fh - 1 - x) * fw + y)) : (x, y) => y * fw + x;
+  let best = -1;
+  for (const dir of turned ? [0, 1] : [0]) for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+    let sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0, n = 0;
+    for (let y = Math.ceil(22 * u) + 1; y < sh - 2; y++) {
+      const low = y > sh - 26 * u;
+      for (let x = 2; x < sw - 2; x++) {
+        if (low && (x < 24 * u || x > sw - 62 * u)) continue;
+        const i = (y * sw + x) * 4, j = at(x + dx, y + dy, dir) * 4;
+        for (let ch = 0; ch < 3; ch++) { const p = A[i + ch], q = raw[j + ch]; sa += p; sb += q; saa += p * p; sbb += q * q; sab += p * q; n++; }
       }
     }
+    if (!n) continue;
+    best = Math.max(best, (sab - (sa * sb) / n) / (Math.sqrt((saa - (sa * sa) / n) * (sbb - (sb * sb) / n)) + 1e-6));
   }
-  const ma = sa / n, mb = sb / n;
-  let num = 0, da = 0, db = 0;
-  for (let i = 0; i < n; i++) { const a = A[i] - ma, b = B[i] - mb; num += a * b; da += a * a; db += b * b; }
-  return num / (Math.sqrt(da * db) + 1e-6);
+  return best;
 }
 
-// ---------- 5. found in raid ----------
+// The found grid can sit a few pixels off the item art. Items already known for sure by name show by how much.
+async function alignIcons(shot, g, known, cacheDir) {
+  shot.dx = shot.dy = 0;
+  if (!known.length) return;
+  const at = async (dx, dy) => {
+    shot.dx = dx; shot.dy = dy;
+    let sum = 0;
+    for (const k of known) sum += await iconScore(shot, g, k.item, k.box, cacheDir);
+    return sum;
+  };
+  let best = [0, 0], top = await at(0, 0);
+  for (const axis of [1, 0]) {
+    const from = [...best];
+    for (let d = -5; d <= 5; d++) {
+      if (!d) continue;
+      const p = [...from]; p[axis] += d;
+      const v = await at(...p);
+      if (v > top + 0.002 * known.length) { top = v; best = p; }
+    }
+  }
+  [shot.dx, shot.dy] = best;
+}
+
+// Reads the text in one spot of the screenshot on its own, enlarged more than the row strips are.
+async function readSpot(worker, img, x, y, w, h, floor) {
+  x = Math.max(0, Math.round(x)); y = Math.max(0, Math.round(y)); w = Math.min(Math.round(w), img.w - x); h = Math.min(Math.round(h), img.h - y);
+  const pad = 10, W = w + 2 * pad, H = h + 2 * pad;
+  const out = Buffer.alloc(W * H * 4, 255);
+  for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
+    const q = ((y + j) * img.w + x + i) * 4;
+    const mn = Math.min(img.px[q], img.px[q + 1], img.px[q + 2]), mx = Math.max(img.px[q], img.px[q + 1], img.px[q + 2]);
+    const o = ((j + pad) * W + i + pad) * 4;
+    out[o] = out[o + 1] = out[o + 2] = 255 - Math.max(0, Math.min(255, (mn - 0.8 * (mx - mn) - floor) * 2.6));
+  }
+  const png = nativeImage.createFromBitmap(out, { width: W, height: H }).resize({ width: W * 4, height: H * 4, quality: "best" }).toPNG();
+  const { data } = await worker.recognize(png, {}, { blocks: true });
+  return (data.blocks ?? []).flatMap((b) => b.paragraphs.flatMap((p) => p.lines.flatMap((l) => l.words)))
+    .map((q) => ({ text: q.text, x0: q.bbox.x0 / 4 - pad, x1: q.bbox.x1 / 4 - pad }));
+}
+
+// ---------- 6. found in raid ----------
 
 // Best match of the found-in-raid mark in the bottom-right of the item's last cell.
 function firScore(img, g, row, col, h) {
@@ -371,71 +559,118 @@ async function scanStash(file, items, dataDir) {
   const tessDir = path.join(dataDir, "tessdata");
   const g0 = detectGrid(img);
   if (!g0) return { ok: false, reason: "no-grid" };
-  const g = await pickRows(img, g0, tessDir, byKey);
+  const g = snapGrid(img, await pickRows(img, g0, tessDir, byKey));
   const rows = await ocrRows(img, g, tessDir);
+  const worker = await getOcr(tessDir);
   const iconDir = path.join(dataDir, "icon-cache");
+  const shot = { image: nativeImage.createFromPath(file) };
 
-  // Labels → candidate items (with how far each short name is from what the OCR read).
-  const found = [];
-  rows.forEach((words, row) => {
-    for (const l of groupLabels(words)) {
-      const col = Math.min(g.cols - 1, Math.max(0, Math.floor(l.x1 / g.c)));
-      found.push({ row, col, label: l.text, cands: candidatesFor(l.text, byKey) });
+  const labels = rows.flatMap((words, row) => groupLabels(words).map((l) => ({ row, col: Math.min(g.cols - 1, Math.max(0, Math.floor(l.x1 / g.c))), ...l })));
+  const boxes = findItems(img, g);
+  const cached = new Set(fs.existsSync(iconDir) ? fs.readdirSync(iconDir).map((f) => f.replace(".png", "")) : []);
+  const haveIcon = items.filter((i) => cached.has(i.id));
+  const sure = [];
+  for (const box of boxes) {
+    if (box.cut || sure.length >= 5) continue;
+    for (const l of labels) {
+      if (l.row !== box.row || l.col !== box.col) continue;
+      const hits = (byKey.get(clean(l.text)) ?? []).filter((it) => fits(it, box));
+      if (hits.length === 1 && !hits[0].types?.includes("gun") && clean(l.text).length >= 4) { sure.push({ item: hits[0], box }); break; }
     }
-  });
-  const labelAt = new Set(found.map((f) => `${f.row},${f.col}`));
-  // How many cells to the left of a label are free of other labels: a gun with attachments covers several.
-  const span = (row, col) => {
-    let n = 1;
-    for (let c = col - 1; c >= 0 && !labelAt.has(`${row},${c}`); c--) n++;
-    return n;
-  };
+  }
+  await alignIcons(shot, g, sure, iconDir);
 
   const out = [];
-  for (const f of found) {
-    if (!f.cands.length) {
-      // Unrecognised: keep it (so it can be fixed by hand) only if it looks like a real label, not icon art.
-      if (clean(f.label).length >= 5 && /^[A-Z0-9]/.test(f.label.trim())) out.push({ row: f.row, col: f.col, label: f.label, id: null, confidence: 0 });
+  for (const box of boxes) {
+    // What the row reading saw at this item's top-right, then (unless that's already a real name) a closer look.
+    const reads = labels.filter((l) => l.row === box.row && l.col === box.col).map((l) => l.text);
+    const real = (t) => (byKey.get(clean(t)) ?? []).some((it) => fits(it, box));
+    const left = g.x0 + (box.col + 1 - box.w) * g.c, top = g.y0 + box.row * g.c, u = g.c / 84;
+    if (!reads.some(real)) {
+      for (const floor of [70, 105]) {
+        const words = await readSpot(worker, img, left + 2, top + u, box.w * g.c - 3, 20 * u, floor);
+        // The label ends at the item's right edge: join what's there, leave out loose bits further left.
+        const right = [];
+        for (const q of words.reverse()) {
+          if (!right.length ? q.x1 < box.w * g.c - 20 * u : right[0].x0 - q.x1 > 14 * u) { if (right.length) break; continue; }
+          right.unshift(q);
+        }
+        const text = right.map((q) => q.text).join(" ").trim();
+        if (/[A-Za-z0-9]/.test(text)) reads.push(text);
+        if (real(text)) break;
+      }
+    }
+    const { cands, exact } = candidatesForBox(reads, box, byKey);
+    const rate = async (list) => {
+      const scored = [];
+      for (const k of list) {
+        const icon = exact && cands.length === 1 ? 1 : await iconScore(shot, g, k.item, box, iconDir);
+        scored.push({ ...k, icon, score: icon - 0.25 * k.cost });
+      }
+      return scored.sort((a, b) => b.score - a.score);
+    };
+    const isGun = (x) => x.item.types?.includes("gun");
+    const rival = (list) => list.find((x) => family(x.item) !== family(list[0].item));
+    let scored = await rate(cands.slice(0, 24));
+    let confidence = 0, how = "";
+    if (scored.length) {
+      const top = scored[0], other = rival(scored), margin = top.score - (other?.score ?? -1);
+      // Colour versions of one thing ("... (FDE)") are as good as identical for keep-or-sell.
+      if (exact && !other) { confidence = 0.95; how = "label"; }
+      else if (isGun(top) && scored.every((x) => isGun(x) || x.icon < 0.4)) {
+        // Attachments change how a gun looks, so its name counts for more than its picture.
+        const named = scored.filter(isGun).sort((a, b) => a.cost - b.cost || b.icon - a.icon);
+        const next = rival(named);
+        scored = named;
+        confidence = !next || next.cost - named[0].cost >= 0.4 || margin >= 0.05 ? 0.8 : 0.45;
+        how = "name+size";
+      } else {
+        confidence = (exact ? (top.icon >= 0.45 && margin >= 0.04) || (top.icon >= 0.3 && margin >= 0.15) : top.icon >= 0.6 && margin >= 0.06) || (top.icon >= 0.9 && margin >= 0.02) ? 0.85 : 0.4;
+        how = "picture";
+      }
+    }
+    // Name unreadable or it doesn't look like that item: try everything of this size with a roughly similar
+    // name (and dog tags, which show a player's name), and believe only a clear picture match.
+    if (!exact && !(scored[0] && (isGun(scored[0]) ? confidence >= 0.5 : scored[0].icon >= 0.6)) && !box.cut) {
+      const wide = [...new Map(reads.flatMap((t) => similarNames(clean(t), byKey, box)).map((k) => [k.item, k])).values()].slice(0, 40);
+      // Plus everything this size whose icon is already on this PC, so the scanner gets better with use.
+      const known = new Set(wide.map((k) => k.item));
+      for (const item of haveIcon) if (!known.has(item) && fits(item, box)) wide.push({ item });
+      if (box.w === 1 && box.h === 1) for (const item of items) if (DOGTAG.test(item.name)) wide.push({ item });
+      const seen = await rate(wide.filter((k) => !isGun(k)).map((k) => ({ item: k.item, cost: 0.08 * Math.min(3, k.cost ?? 3) }))); // the name only breaks ties
+      if (seen[0]?.icon >= 0.93 && seen[0].icon - (rival(seen)?.icon ?? 0) >= 0.05) { scored = seen; confidence = 0.8; how = "picture only"; }
+      else if (seen[0]?.icon >= 0.88 && !(scored[0]?.icon >= 0.45)) { scored = seen; confidence = 0.4; how = "picture guess"; }
+      else if (scored[0] && !isGun(scored[0]) && scored[0].icon < 0.45) scored = [];
+    }
+    const won = scored[0];
+    const near = (t) => (won?.item.short ? fuzzyCost(clean(t), clean(won.item.short)) : 0);
+    const label = [...reads].sort((a, b) => near(a) - near(b))[0] ?? "";
+    const base = { row: box.row, col: box.col, bw: box.w, bh: box.h, label };
+    if (!won) {
+      // Runs off the bottom of the screen: nothing useful to show.
+      if (box.cut || box.covered) continue;
+      out.push({ ...base, id: null, confidence: 0 });
       continue;
     }
-    let pick = f.cands[0].item, confidence = 0.95, how = "label";
-    // An exact, unique label needs nothing else. Otherwise text and picture decide together: every plausible
-    // match is compared with the screenshot, and a bigger text mismatch costs a little picture score.
-    if (f.cands.length > 1 || f.cands[0].cost > 0) {
-      const scored = [];
-      for (const c of f.cands.slice(0, 12)) {
-        const icon = await iconScore(img, g, c.item, f.row, f.col, iconDir);
-        scored.push({ item: c.item, icon, cost: c.cost, score: icon - 0.25 * c.cost });
-      }
-      scored.sort((a, b) => b.score - a.score);
-      pick = scored[0].item;
-      const margin = scored[0].score - (scored[1]?.score ?? -1);
-      if (f.cands.length > 1) {
-        // Several possibilities: confident only if the picture really looks like the winner and beats the rest.
-        confidence = scored[0].icon >= 0.3 && margin >= 0.08 ? 0.85 : 0.4;
-        how = "icon";
-      } else {
-        // One near-miss match: trust the text unless the picture clearly disagrees.
-        confidence = scored[0].icon >= 0.15 ? 0.85 : 0.4;
-        how = "label+icon";
-      }
-      // Modded guns don't look like their stock icon. If the picture is inconclusive and the label sits on an
-      // item as wide as the gun (no other labels in the way), it's the gun, not one of its parts.
-      const gun = f.cands.find((c) => c.item.types?.includes("gun"))?.item;
-      if (confidence < 0.5 && gun && span(f.row, f.col) >= Math.max(2, gun.w - 1)) { pick = gun; confidence = 0.7; how = "size"; }
-      // Short labels with no exact text match are often icon art read as letters ("EEN"): the picture must agree.
-      else if (clean(f.label).length <= 3 && f.cands[0].cost > 0 && scored[0].icon < 0.35) {
-        out.push({ row: f.row, col: f.col, label: f.label, id: null, confidence: 0 });
-        continue;
-      }
-    }
     out.push({
-      row: f.row, col: f.col, label: f.label, id: pick.id, name: pick.name, w: pick.w, h: pick.h, how,
-      confidence, alternatives: f.cands.length > 1 ? f.cands.slice(0, 12).map((c) => c.item.id) : [],
+      ...base, id: won.item.id, name: won.item.name, w: box.w, h: box.h, how, confidence, icon: Math.round(won.icon * 100) / 100,
+      margin: Math.round((won.score - (rival(scored)?.score ?? -1)) * 100) / 100,
+      alternatives: scored.length > 1 ? scored.slice(0, 12).map((x) => x.item.id) : [],
     });
   }
+  // A top row where nothing could be read is half scrolled out of view: leave it out.
+  if (!out.some((i) => i.row === 0 && i.id && i.confidence >= 0.5)) for (let n = out.length - 1; n >= 0; n--) if (out[n].row === 0) out.splice(n, 1);
   // The mark sits in the item's right-most column (where the label is), on its bottom row.
-  for (const it of out) if (it.id) it.fir = firScore(img, g, it.row, it.col, Math.min(it.h ?? 1, 4)) > 0.7;
+  for (const it of out) if (it.id && g.y0 + (it.row + it.bh) * g.c < img.h) it.fir = firScore(img, g, it.row, it.col, it.bh) > 0.7;
+  // Rounds in an ammo stack (or roubles in a pile), bottom-right.
+  const stacks = new Set(items.filter((i) => (i.types?.includes("ammo") && !i.types.includes("grenade")) || MONEY.has(i.id)).map((i) => i.id));
+  for (const it of out) {
+    if (!stacks.has(it.id) || g.y0 + (it.row + it.bh) * g.c > g.bottom + 4) continue;
+    const u = g.c / 84;
+    const words = await readSpot(worker, img, g.x0 + it.col * g.c + 3, g.y0 + (it.row + it.bh) * g.c - 23 * u, g.c - 5, 20 * u, 60);
+    const digits = words.filter((q) => q.x1 > g.c - 24 * u).map((q) => q.text).join("").toUpperCase().replace(/[ODQ]/g, "0").replace(/[IL|]/g, "1").replace(/S/g, "5").replace(/B/g, "8").replace(/Z/g, "2");
+    if (/^\d{1,7}$/.test(digits) && Number(digits) > 0) it.count = Number(digits);
+  }
 
   // A picture of just the stash grid, for drawing the results over.
   const crop = nativeImage.createFromPath(file).crop({ x: g.x0, y: g.y0, width: g.cols * g.c, height: Math.min(img.h - g.y0, g.rows * g.c) });

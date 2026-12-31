@@ -1,3 +1,5 @@
+import { metaParts } from "./meta.js";
+
 // Loads map and quest data from tarkov.dev's JSON API (https://json.tarkov.dev/endpoints) and converts it
 // into the shape the map page uses. The JSON API stores names as translation keys and links objects by id,
 // so we resolve both here. Shared by the Worker and the daily snapshot job (scripts/snapshot-data.mjs).
@@ -181,11 +183,25 @@ export async function loadTasks(mode = "regular") {
 // (quest hand-ins and hideout upgrades), all keyed by item id.
 export async function loadItems(mode = "regular") {
   const get = getJson(mode);
-  const [itemsData, itemsEn, tasksData, tasksEn, tradersEn, hideout, hideoutEn] = await Promise.all([
-    get("items"), get("items_en"), get("tasks"), get("tasks_en"), get("traders_en"), get("hideout"), get("hideout_en"),
+  const [itemsData, itemsEn, tasksData, tasksEn, tradersData, tradersEn, hideout, hideoutEn, barters, crafts] = await Promise.all([
+    get("items"), get("items_en"), get("tasks"), get("tasks_en"), get("traders"), get("traders_en"), get("hideout"), get("hideout_en"),
+    // Nice to have: without them the page just can't mention barters and crafts.
+    get("barters").catch(() => []), get("crafts").catch(() => []),
   ]);
   const name = (id) => itemsEn[`${id} Name`] ?? id;
   const trader = (id) => tradersEn[`${id} Nickname`] ?? id;
+
+  // Who can get you another one, as compact rows. task = id of the quest that unlocks the offer, or 0.
+  const traders = Object.values(tradersData).map((t) => ({
+    id: t.id, name: trader(t.id), image: t.imageLink ?? null,
+    levels: (t.levels ?? []).map((l) => l.requiredPlayerLevel ?? 0), // player level needed for loyalty level 1, 2, 3, 4
+  }));
+  const traderNo = new Map(traders.map((t, n) => [t.id, n]));
+  const bartersFor = {}, craftsFor = {};
+  for (const b of Object.values(barters)) {
+    if (b.offeredItem?.item && traderNo.has(b.trader)) (bartersFor[b.offeredItem.item] ??= []).push([traderNo.get(b.trader), b.minTraderLevel ?? 1, b.taskUnlock ?? 0]);
+  }
+  for (const c of Object.values(crafts)) if (c.productItem?.item) (craftsFor[c.productItem.item] ??= []).push([c.station, c.level ?? 1]);
 
   const items = Object.values(itemsData.items)
     .filter((i) => !i.types?.includes("preset") && !i.types?.includes("disabled"))
@@ -200,8 +216,13 @@ export async function loadItems(mode = "regular") {
         flea: i.avg24hPrice || i.lastLowPrice || null,
         fleaLevel: mode === "season" ? null : i.minLevelForFlea ?? null, // the season's flea opens with a task instead
         noFlea: i.types?.includes("noFlea") ?? false,
+        offers: i.types?.includes("noFlea") ? null : i.lastOfferCount ?? null, // flea listings at tarkov.dev's last look
+        base: i.basePrice ?? 0, // the flea fee is worked out from this
         trader: best ? { name: trader(best.trader), price: best.priceRUB } : null,
-        buyable: (i.buyFromTrader ?? []).length > 0, // a trader sells it: always replaceable
+        // [trader number, ₽ price, loyalty level, task]
+        buy: (i.buyFromTrader ?? []).filter((b) => traderNo.has(b.trader)).map((b) => [traderNo.get(b.trader), b.priceRUB, b.minTraderLevel ?? 1, b.taskUnlock ?? 0]).sort((a, b) => a[1] - b[1]),
+        barter: bartersFor[i.id], // [trader number, loyalty level, task]
+        craft: craftsFor[i.id], // [hideout station id, level]
         types: (i.types ?? []).filter((t) => ["barter", "keys", "ammo", "meds", "provisions", "gun", "mods", "armor", "rig", "backpack", "container", "headphones", "glasses", "helmet", "wearable", "grenade"].includes(t)),
         icon: i.iconLink ?? null,
         grid: i.gridImageLink ?? null, // full-size stash icon, used by the desktop app's stash scanner
@@ -245,8 +266,16 @@ export async function loadItems(mode = "regular") {
     if (rounds.length) ammo[n] = rounds;
   }
 
+  // Quest names and levels: unlocks for trader offers, and a floor for the player's own level.
+  const tasks = {};
+  for (const t of Object.values(tasksData.tasks)) tasks[t.id] = [tasksEn[t.name] ?? t.name, t.minPlayerLevel ?? 0];
+
   if (items.length < 1000) throw new Error(`json.tarkov.dev returned only ${items.length} items`);
-  return { items, quests, stations, compat: { slots, ammo }, fleaLevel: itemsData.fleaMarket?.minPlayerLevel ?? 15 };
+  return {
+    items, quests, stations, traders, tasks, compat: { slots, ammo, ...metaParts(Object.values(itemsData.items), index) },
+    fleaLevel: itemsData.fleaMarket?.minPlayerLevel ?? 15,
+    fleaFee: [itemsData.fleaMarket?.sellOfferFeeRate ?? 0.05, itemsData.fleaMarket?.sellRequirementFeeRate ?? 0.05],
+  };
 }
 
 export const LOADERS = { maps: loadMaps, tasks: loadTasks, items: loadItems };

@@ -222,7 +222,7 @@ function syncDataMode() {
   if (!mine || mode === app.dataMode) return;
   app.dataMode = mode;
   store.set("dataMode", mode);
-  Object.assign(stash, { data: null, loading: null, gunGear: null, hideout: store.get(hideoutKey(), {}) });
+  Object.assign(stash, { data: null, loading: null, gunGear: null, hideout: store.get(hideoutKey(), {}), me: store.get(meKey(), {}) });
   loadData();
   if (!$("#stash").hidden) openStash();
 }
@@ -1542,10 +1542,14 @@ const VALUABLE_PER_SLOT = 40000;
 // find). An item needed found-in-raid later is worth holding only if it's at least this valuable.
 const RARE_PRICE = 40000;
 const JUNK_PER_SLOT = 5000;
+// Flea supply, from how many of an item were listed when tarkov.dev last looked.
+const PLENTY = 20, FEW = 5;
+const meKey = () => (app.dataMode === "regular" ? "stashMe" : `stashMe:${app.dataMode}`); // level and trader levels, per character
 const hideoutKey = () => (app.dataMode === "regular" ? "hideoutLevels" : `hideoutLevels:${app.dataMode}`); // each character has its own hideout
 const stash = {
   data: null, loading: null, tab: desktop ? "scan" : "check", query: "", squad: store.get("stashSquad", true), hideout: store.get(hideoutKey(), {}),
-  scan: null, scanning: false, selected: null, fixes: store.get("scanFixes", {}), // stash scanner (desktop app only)
+  scan: null, scanning: false, selected: null, sellTo: null, fixes: store.get("scanFixes", {}), // stash scanner (desktop app only)
+  me: store.get(meKey(), {}), // { level, traders: { traderId: loyalty level } }
   guns: store.get("mainGuns", []), gunGear: null, // "main guns": their ammo and attachments are kept, not sold
 };
 
@@ -1569,6 +1573,114 @@ function gunGear() {
   return (stash.gunGear = gear);
 }
 
+// ---------- my level and what I can buy ----------
+// Tarkov doesn't log your level, so you type it in. Until then it's at least what your quests require.
+function levelFloor() {
+  const p = me();
+  let min = 1;
+  for (const id of [...(p?.quests ?? []), ...(p?.questsEnded ?? [])]) min = Math.max(min, stash.data?.tasks?.[id]?.[1] ?? 1);
+  return min;
+}
+const myLevel = () => Math.max(Number(stash.me.level) || 0, levelFloor());
+const saveMe = () => store.set(meKey(), stash.me);
+// Loyalty level with a trader: what I set, else the most my level allows.
+function loyalty(n) {
+  const t = stash.data.traders?.[n];
+  if (!t) return 1;
+  const max = t.levels.filter((l) => l <= myLevel()).length || 1;
+  return Number(stash.me.traders?.[t.id]) || max;
+}
+const fleaOpen = () => myLevel() >= (stash.data.fleaLevel ?? 15);
+const canUseFlea = (item) => !item.noFlea && fleaOpen() && myLevel() >= (item.fleaLevel ?? 0);
+const fleaFrom = (item) => Math.max(item.fleaLevel ?? 0, stash.data.fleaLevel ?? 15);
+
+// How hard would it be to get another one? grade: easy / limited / hard / never (raid only).
+function reacquire(item) {
+  const d = stash.data, ended = myEndedQuests();
+  const open = ([n, ll, task]) => loyalty(n) >= ll && (!task || ended.has(task));
+  const why = ([n, ll, task]) => `${d.traders[n].name} level ${ll}${task && !ended.has(task) ? ` after the quest ${d.tasks?.[task]?.[0] ?? "that unlocks it"}` : ""}`;
+  const offers = (item.buy ?? []).map(([n, price, ll, task]) => ({ row: [n, ll, task], price }));
+  const now = offers.find((o) => open(o.row));
+  const swap = (item.barter ?? []).find(open);
+  const craft = (item.craft ?? []).find(([st, l]) => Number(stash.hideout[st] ?? 0) >= l);
+  const notes = [];
+  if (now) notes.push(`${d.traders[now.row[0]].name} sells it for ${rub(now.price)}`);
+  const listed = item.offers ?? 0;
+  const flea = canUseFlea(item);
+  if (flea) notes.push(listed ? `${listed >= 100 ? "100+" : listed} on the flea` : "none on the flea lately");
+  if (!now && swap) notes.push(`barter with ${d.traders[swap[0]].name}`);
+  if (!now && craft) notes.push("you can craft it");
+  let grade;
+  if (now || (flea && listed >= PLENTY)) grade = "easy";
+  else if ((flea && listed >= FEW) || swap || craft) grade = "limited";
+  else {
+    if (!flea && !item.noFlea) notes.push(`flea opens for this at level ${fleaFrom(item)}`);
+    if (offers.length) notes.push(`${why(offers[0].row)} sells it`);
+    else if (item.barter?.length) notes.push(`barter: ${why(item.barter[0])}`);
+    grade = flea || offers.length || item.barter?.length || !item.noFlea ? "hard" : "never";
+    if (grade === "never") notes.push(item.craft?.length ? "can't be bought, only crafted or found" : "can't be bought, only found in raid");
+  }
+  return { grade, notes };
+}
+const GRADE = { easy: "Easy to re-buy", limited: "Limited supply", hard: "Hard to replace", never: "Raid find only" };
+
+// ---------- selling ----------
+// The flea market's listing fee (paid even if it sells for less than you hoped), Tarkov's own formula.
+function fleaFee(item, price) {
+  const base = item.base, [offerRate, askRate] = stash.data.fleaFee ?? [0.05, 0.05];
+  if (!base || !price) return 0;
+  let po = Math.log10(base / price), pr = Math.log10(price / base);
+  if (price < base) po = po ** 1.08;
+  else pr = pr ** 1.08;
+  return base * offerRate * 4 ** po + price * askRate * 4 ** pr;
+}
+// Every way to sell one, best first. price = what you'd end up with.
+function saleOptions(item) {
+  const out = [];
+  if (item.trader) {
+    const t = stash.data.traders?.find((x) => x.name === item.trader.name);
+    out.push({ kind: "trader", where: item.trader.name, image: t?.image, price: item.trader.price });
+  }
+  if (item.flea && !item.noFlea) {
+    const price = Math.round(item.flea - fleaFee(item, item.flea));
+    out.push({ kind: "flea", where: "Flea", price, list: item.flea, locked: canUseFlea(item) ? 0 : fleaFrom(item) });
+  }
+  // The flea has to pay clearly more after its fee: a trader is instant and always buys.
+  const worth = (o) => (o.locked || o.price <= 0 ? -1 : o.kind === "flea" ? (o.price - 2000) / 1.1 : o.price);
+  return out.sort((a, b) => worth(b) - worth(a));
+}
+function bestSale(item) {
+  const top = saleOptions(item)[0];
+  return top && !top.locked && top.price > 0 ? top : null;
+}
+const saleIcon = (o, cls = "") => o.kind === "flea" ? `<span class="sale-icon flea ${cls}">F</span>`
+  : o.image ? `<img class="sale-icon ${cls}" src="${esc(o.image)}" alt="" loading="lazy" />` : `<span class="sale-icon ${cls}">${esc(o.where[0])}</span>`;
+function saleChips(item) {
+  const all = saleOptions(item);
+  if (!all.length) return `<span class="sub">Can't be sold</span>`;
+  return all.map((o, n) => {
+    const best = n === 0 && !o.locked && o.price > 0;
+    const tip = o.locked ? `You can't sell this on the flea until level ${o.locked}` : o.kind === "flea" ? `Lists for about ${rub(o.list)}; ${rub(o.price)} is what's left after the flea fee` : `${o.where} pays the most of all traders`;
+    return `<span class="sale ${o.kind}${best ? " best" : ""}${o.locked ? " locked" : ""}" title="${esc(tip)}">${saleIcon(o)}${best ? "Sell: " : ""}${esc(o.where)} ${rub(o.price)}${o.locked ? ` · from level ${o.locked}` : ""}</span>`;
+  }).join("");
+}
+
+// ---------- meta parts ----------
+// The server works out each gun's best builds (lowest recoil, and recoil + ergonomics balanced).
+function metaInfo(item) {
+  const d = stash.data;
+  d.itemNo ??= new Map(d.items.map((i, n) => [i.id, n]));
+  d.judged ??= new Set(d.compat?.judged ?? []);
+  const n = d.itemNo.get(item.id);
+  const guns = (d.compat?.meta?.[n] ?? []).map((g) => d.items[g]).filter(Boolean);
+  const name = (g) => g.short || g.name;
+  return {
+    mine: guns.filter((g) => stash.guns.includes(g.id)).map(name),
+    guns: [...new Set(guns.map(name))],
+    judged: d.judged.has(n),
+  };
+}
+
 function setGuns(ids) {
   stash.guns = ids;
   stash.gunGear = null;
@@ -1580,13 +1692,20 @@ function gunsBar() {
   const d = stash.data;
   const chips = stash.guns.map((id) => d.byId.get(id)).filter(Boolean)
     .map((g) => `<span class="gun-chip">${esc(g.short || g.name)}<button data-ungun="${esc(g.id)}" title="Remove">×</button></span>`).join("");
-  return `<div class="guns-bar"><span class="sub">My main guns:</span>${chips || `<span class="sub">none yet</span>`}
+  const floor = levelFloor();
+  return `<div class="guns-bar"><label class="sub" for="my-level">My level:</label>
+    <input id="my-level" class="search level" type="number" min="1" max="79" value="${stash.me.level ? myLevel() : ""}" placeholder="${floor}+" />
+    <a href="#" class="sub" id="go-traders">trader levels</a>
+    <span class="bar-gap"></span><span class="sub">My main guns:</span>${chips || `<span class="sub">none yet</span>`}
     <input id="gun-search" class="search" placeholder="Add a gun (e.g. M4A1)…" autocomplete="off" spellcheck="false" />
     <div id="gun-results" class="gun-results"></div>
-    <div class="sub gun-hint">Ammo and attachments that fit them get a purple <b>For your gun</b> tag and stay off the sell list.</div></div>`;
+    <div class="sub gun-hint">${stash.me.level ? "" : `<b>Set your level</b> so prices and "hard to replace" match what you can buy and sell${floor > 1 ? ` (your quests say at least ${floor})` : ""}. `}Ammo, sights and magazines for your guns, and the best parts for them, get a purple tag and stay off the sell list.</div></div>`;
 }
 function wireGunsBar(rerender) {
   for (const b of document.querySelectorAll("[data-ungun]")) b.onclick = () => { setGuns(stash.guns.filter((g) => g !== b.dataset.ungun)); rerender(); };
+  $("#go-traders")?.addEventListener("click", (e) => { e.preventDefault(); openStash("hideout"); });
+  const lvl = $("#my-level");
+  if (lvl) lvl.onchange = () => { stash.me.level = Math.min(79, Math.max(0, Math.round(Number(lvl.value)) || 0)) || undefined; saveMe(); rerender(); };
   const input = $("#gun-search");
   if (!input) return;
   input.oninput = () => {
@@ -1641,32 +1760,39 @@ function itemVerdict(item) {
     }
   }
   const slots = item.w * item.h;
-  const fleaOk = item.flea && !item.noFlea;
-  const best = Math.max(item.trader?.price ?? 0, fleaOk ? item.flea : 0);
-  const perSlot = best / slots;
-  const forGuns = gunGear().get(item.id) ?? [];
-  // "Needed later" only means hold it if you couldn't easily get another: a later found-in-raid need for
-  // something valuable. Anything you can buy then (no FIR needed, or a trader sells it) or that's cheap and
-  // common can be used or sold now.
-  const market = (fleaOk ? item.flea : 0) || (item.trader ? item.trader.price * 2 : 0);
-  const holdLater = !keep.length && later.length > 0 && laterNeedsFir && market >= RARE_PRICE;
+  const sale = bestSale(item);
+  const perSlot = (sale?.price ?? 0) / slots;
+  const again = reacquire(item);
+  const scarce = again.grade === "hard" || again.grade === "never";
+  const fits = gunGear().get(item.id) ?? [];
+  const meta = metaInfo(item);
+  // Kept for my guns: the best parts, plus ammo, sights, magazines and the like, which stats can't rank.
+  const mainGun = stash.guns.includes(item.id);
+  const forGuns = mainGun ? [item.short || item.name] : meta.mine.length ? meta.mine : meta.judged ? [] : fits;
+  const outclassed = fits.length && meta.judged && !meta.mine.length; // fits, but there are better parts
+  // Best parts for other guns are worth a slot only if you couldn't just buy them back.
+  const holdMeta = !forGuns.length && meta.guns.length > 0 && scarce;
+  // "Needed later" means hold it if you couldn't easily get another: a found-in-raid need for something
+  // valuable or scarce, or anything you can't buy right now. The rest can be used or sold.
+  const market = item.flea && !item.noFlea ? item.flea : (item.trader?.price ?? 0) * 2;
+  const holdLater = !keep.length && later.length > 0 && (scarce || (laterNeedsFir && market >= RARE_PRICE));
   const replaceable = !keep.length && later.length > 0 && !holdLater;
   const replaceNote = !replaceable ? null
-    : !laterNeedsFir ? (item.buyable ? "a trader sells it, buy one when you need it" : "found in raid isn't required, so you can buy one when you need it")
+    : !laterNeedsFir ? "found in raid isn't required, so buy one when you need it"
     : `common enough to find again (~${rub(market)})`;
   const tags = [];
   if (keep.length) tags.push(["keep", "Keep"]);
-  if (forGuns.length) tags.push(["gun", `For your ${forGuns.join(", ")}`]);
-  if (holdLater) tags.push(["later", "Hold: needed later, hard to replace"]);
+  if (forGuns.length) tags.push(["gun", mainGun ? "Your main gun" : `${meta.mine.length ? "Meta for" : "For"} your ${forGuns.join(", ")}`]);
+  if (holdLater) tags.push(["later", laterNeedsFir ? "Hold: needed found in raid later" : "Hold: needed later, hard to replace"]);
+  if (holdMeta) tags.push(["meta", "Hold: meta part, hard to replace"]);
+  else if (meta.guns.length && !meta.mine.length) tags.push(["replace", again.grade === "easy" ? "Meta part, easy to get again" : "Meta part, limited supply"]);
   if (replaceable) tags.push(["replace", "Needed later, easy to replace"]);
   if (perSlot >= VALUABLE_PER_SLOT) tags.push(["valuable", "Valuable"]);
-  if (!keep.length && !later.length && !forGuns.length && best && perSlot < JUNK_PER_SLOT) tags.push(["junk", "Low value"]);
-  // Where to sell, if you're selling: flea only wins when it pays clearly more than the best trader.
-  let sell = null;
-  if (item.trader && fleaOk && item.flea > item.trader.price * 1.2) sell = `Flea ~${rub(item.flea)}${item.fleaLevel ? ` (from level ${item.fleaLevel})` : ""}, or ${item.trader.name} ${rub(item.trader.price)}`;
-  else if (item.trader) sell = `${item.trader.name} ${rub(item.trader.price)}${fleaOk ? ` · flea ~${rub(item.flea)}` : ""}`;
-  else if (fleaOk) sell = `Flea ~${rub(item.flea)}${item.fleaLevel ? ` (from level ${item.fleaLevel})` : ""}`;
-  return { keep, later, forGuns, holdLater, replaceable, replaceNote, tags, sell, perSlot, slots };
+  if (!keep.length && !later.length && !forGuns.length && !holdMeta && sale && perSlot < JUNK_PER_SLOT) tags.push(["junk", "Low value"]);
+  const partNote = meta.guns.length ? `Among the best parts for ${meta.guns.slice(0, 5).join(", ")}${meta.guns.length > 5 ? ` and ${meta.guns.length - 5} more guns` : ""}.`
+    : outclassed ? `Fits your ${fits.join(", ")}, but better parts exist.`
+    : meta.judged ? "Not among the best parts for any gun." : null;
+  return { keep, later, forGuns, holdLater, holdMeta, replaceable, replaceNote, partNote, tags, sale, again, perSlot, slots };
 }
 
 function itemCard(item, extra = "") {
@@ -1677,7 +1803,11 @@ function itemCard(item, extra = "") {
     ${item.icon ? `<img class="item-icon" src="${esc(item.icon)}" alt="" loading="lazy" />` : `<div class="item-icon"></div>`}
     <div class="item-main">
       <div class="item-title">${esc(item.name)} ${v.tags.map(([c, t]) => `<span class="verdict ${c}">${t}</span>`).join("")}${extra}</div>
-      <div class="item-sub">${v.sell ? `Sell: ${esc(v.sell)}` : "No sell price"} · ${v.slots} slot${v.slots > 1 ? "s" : ""}${v.perSlot ? ` · ${rub(v.perSlot)}/slot` : ""}
+      <div class="sales">${saleChips(item)}</div>
+      <div class="item-sub"><span class="grade ${v.again.grade}">${GRADE[v.again.grade]}</span> ${esc(v.again.notes.join(" · "))}</div>
+      ${v.partNote ? `<div class="item-sub">${esc(v.partNote)}</div>` : ""}
+      ${item.types?.includes("gun") ? `<div class="item-sub">Prices are for the plain gun. Attachments are worth extra, so check them before selling.</div>` : ""}
+      <div class="item-sub">${v.slots} slot${v.slots > 1 ? "s" : ""}${v.perSlot ? ` · ${rub(v.perSlot)}/slot` : ""}
         ${item.wiki ? ` · <a href="${esc(item.wiki)}" target="_blank" rel="noopener">wiki</a>` : ""}</div>
       ${list(v.keep, "keep")}${list(v.later, "later", 2)}${v.replaceNote ? `<div class="item-sub">Fine to use or sell now: ${esc(v.replaceNote)}.</div>` : ""}
     </div>
@@ -1722,27 +1852,28 @@ async function openStash(tab) {
 // The app reads items off a stash screenshot (Tarkov's screenshot key, out of raid). Here we draw the
 // results over that picture with a verdict colour per item, and let people correct mistakes.
 
-const scanFixKey = (label) => String(label ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+const labelKey = (label) => String(label ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+// My corrections are remembered by the name on the item and its size (an MPX magazine isn't an MPX).
+const scanFixKey = (it) => labelKey(it.label) + (it.bw ? `|${it.bw}x${it.bh}` : "");
+function savedFix(it) {
+  const exact = stash.fixes[scanFixKey(it)];
+  if (exact || !it.bw) return exact;
+  // Corrections made before sizes were known: use them where the size agrees.
+  const id = stash.fixes[labelKey(it.label)], item = id && stash.data.byId.get(id);
+  return item && (item.types?.includes("gun") ? it.bw >= 2 : item.w * item.h === it.bw * it.bh) ? id : undefined;
+}
 
 function scanItems() {
   const d = stash.data, s = stash.scan;
   return (s?.items ?? []).map((it) => {
-    const fixId = stash.fixes[scanFixKey(it.label)];
+    const fixId = savedFix(it);
     const id = fixId ?? it.id;
     const item = id ? d.byId.get(id) : null;
     const v = item ? itemVerdict(item) : null;
     const unsure = !fixId && (!item || it.confidence < 0.5);
-    const kind = !item ? "unknown" : v.keep.length ? "keep" : v.forGuns.length ? "gun" : v.holdLater ? "later" : v.tags.some(([c]) => c === "valuable") ? "valuable" : "sell";
+    const kind = !item ? "unknown" : v.keep.length ? "keep" : v.forGuns.length ? "gun" : v.holdLater ? "later" : v.holdMeta ? "meta" : v.tags.some(([c]) => c === "valuable") ? "valuable" : "sell";
     return { ...it, id, item, v, unsure, fixed: !!fixId, kind };
   });
-}
-
-function bestSale(item) {
-  const fleaOk = item.flea && !item.noFlea;
-  if (item.trader && fleaOk && item.flea > item.trader.price * 1.2) return { where: `Flea${item.fleaLevel ? ` (lvl ${item.fleaLevel}+)` : ""}`, price: item.flea };
-  if (item.trader) return { where: item.trader.name, price: item.trader.price };
-  if (fleaOk) return { where: "Flea", price: item.flea };
-  return null;
 }
 
 function renderScan() {
@@ -1759,27 +1890,30 @@ function renderScan() {
   const items = scanItems();
   const known = items.filter((i) => i.item);
   const count = (k) => items.filter((i) => i.kind === k).length;
-  const total = known.reduce((sum, i) => sum + (bestSale(i.item)?.price ?? 0), 0);
+  const total = known.reduce((sum, i) => sum + (i.v.sale?.price ?? 0) * (i.count ?? 1), 0);
   // Sell list: everything not needed for quests/hideout, grouped by where it sells best.
   const sell = new Map();
   for (const i of known) {
-    if (i.kind === "keep" || i.kind === "later" || i.kind === "gun") continue;
-    const b = bestSale(i.item);
-    if (!b) continue;
-    const g = sell.get(b.where) ?? { total: 0, items: new Map() };
-    g.total += b.price;
+    if (i.kind === "keep" || i.kind === "later" || i.kind === "gun" || i.kind === "meta") continue;
+    const b = i.v.sale;
+    if (!b || CURRENCY_IDS.has(i.item.id)) continue;
+    const count = i.count ?? 1; // rounds in an ammo stack
+    const g = sell.get(b.where) ?? { total: 0, via: b, items: new Map() };
+    g.total += b.price * count;
     const e = g.items.get(i.item.id) ?? { item: i.item, n: 0, price: b.price };
-    e.n++;
+    e.n += count;
+    e.unsure ||= i.unsure;
     g.items.set(i.item.id, e);
     sell.set(b.where, g);
   }
+  if (!sell.has(stash.sellTo)) stash.sellTo = null;
   const sel = items[stash.selected] ?? null;
   const { cols, rows } = s.grid;
 
   body.innerHTML = `
     <div class="scan-head">
       <div class="scan-chips">
-        <span class="verdict keep">${count("keep")} keep</span>${stash.guns.length ? `<span class="verdict gun">${count("gun")} for your guns</span>` : ""}<span class="verdict later">${count("later")} hold for later</span>
+        <span class="verdict keep">${count("keep")} keep</span>${stash.guns.length ? `<span class="verdict gun">${count("gun")} for your guns</span>` : ""}<span class="verdict later">${count("later")} hold for later</span>${count("meta") ? `<span class="verdict meta">${count("meta")} rare meta parts</span>` : ""}
         <span class="verdict valuable">${count("valuable")} valuable</span><span class="verdict junk">${count("sell")} safe to sell</span>
         ${items.filter((i) => i.unsure).length ? `<span class="verdict unsure">${items.filter((i) => i.unsure).length} unsure</span>` : ""}
         <span class="sub">· ${known.length} items worth ~${rub(total)} · scanned ${new Date(s.at).toLocaleTimeString()}</span>
@@ -1792,29 +1926,35 @@ function renderScan() {
         <div class="scan-img" style="aspect-ratio:${cols} / ${rows}">
           <img src="${s.image}" alt="Your stash" />
           ${items.map((i, n) => {
-            const w = Math.min(i.item?.w ?? 1, i.col + 1), h = Math.min(i.item?.h ?? 1, rows - i.row);
-            return `<button class="scan-box ${i.kind}${i.unsure ? " unsure" : ""}${n === stash.selected ? " sel" : ""}" data-n="${n}"
+            // Newer app versions measure each item on screen (a modded gun is bigger than its plain size).
+            const w = Math.min(i.bw ?? i.item?.w ?? 1, i.col + 1), h = Math.min(i.bh ?? i.item?.h ?? 1, rows - i.row);
+            const sells = (i.kind === "sell" || i.kind === "valuable") && i.v.sale;
+            const dim = stash.sellTo && !(sells && sells.where === stash.sellTo);
+            return `<button class="scan-box ${i.kind}${dim ? " dim" : ""}${i.unsure ? " unsure" : ""}${n === stash.selected ? " sel" : ""}" data-n="${n}"
               style="left:${((i.col + 1 - w) / cols) * 100}%;top:${(i.row / rows) * 100}%;width:${(w / cols) * 100}%;height:${(h / rows) * 100}%"
-              title="${esc(i.item?.name ?? `Unrecognised: ${i.label}`)}"></button>`;
+              title="${esc(i.item?.name ?? `Unrecognised: ${i.label}`)}${sells ? ` · sell to ${esc(sells.where)} ${rub(sells.price)}` : ""}">${sells ? saleIcon(sells, "on-box") : ""}</button>`;
           }).join("")}
         </div>
-        <div class="sub" style="margin-top:6px">Click an item for details. Outline: <span class="legend-k keep">keep</span> <span class="legend-k gun">for your guns</span> <span class="legend-k later">hold for later</span>
-          <span class="legend-k valuable">valuable</span> <span class="legend-k sell">safe to sell</span> <span class="legend-k unsure">unsure</span></div>
+        <div class="sub" style="margin-top:6px">Click an item for details. Outline: <span class="legend-k keep">keep</span> <span class="legend-k gun">for your guns</span> <span class="legend-k later">hold for later</span> <span class="legend-k meta">rare meta part</span>
+          <span class="legend-k valuable">valuable</span> <span class="legend-k sell">safe to sell</span> <span class="legend-k unsure">unsure</span><br/>The small picture on an item is who to sell it to: a trader, or <span class="sale-icon flea">F</span> for the flea.</div>
       </div>
       <div class="scan-side">
         ${sel ? scanDetail(sel) : `<div class="hint">Click an item in the picture to see why, or to fix it if it's wrong.</div>`}
         <div class="section-title">Sell list</div>
+        ${sell.size > 1 ? `<div class="sub">Click a trader or the flea to see just their items in the picture.</div>` : ""}
+        ${stash.me.level ? "" : `<div class="hint warn">Set your level above. Until then this assumes level ${myLevel()}, so the flea may look closed.</div>`}
         ${[...sell].sort((a, b) => b[1].total - a[1].total).map(([where, g]) => `
-          <div class="keep-station">${esc(where)} · ${rub(g.total)}</div>
+          <button class="sell-to ${g.via.kind}${stash.sellTo === where ? " on" : ""}" data-sellto="${esc(where)}" title="Show only these in the picture">${saleIcon(g.via, "big")}<span><b>${g.via.kind === "flea" ? "List on the flea" : `Sell to ${esc(where)}`}</b><span class="sub">${[...g.items.values()].length} kinds${g.via.kind === "flea" ? " · after fees" : ""}</span></span><b class="sell-total">${rub(g.total)}</b></button>
           ${[...g.items.values()].sort((a, b) => b.price * b.n - a.price * a.n).map((e) => `
             <div class="keep-row">${e.item.icon ? `<img class="item-icon sm" src="${esc(e.item.icon)}" alt="" loading="lazy" />` : ""}
-              <span class="keep-count">×${e.n}</span><span class="keep-main">${esc(e.item.name)}</span><span class="sub keep-price">${rub(e.price * e.n)}</span></div>`).join("")}
+              <span class="keep-count">×${e.n}</span><span class="keep-main">${esc(e.item.name)}${e.unsure ? ` <span class="verdict unsure">check</span>` : ""}${e.item.types?.includes("gun") ? `<div class="sub">plain gun price, check its attachments first</div>` : ""}</span><span class="sub keep-price">${rub(e.price * e.n)}</span></div>`).join("")}
         `).join("") || `<div class="muted">Nothing here you should sell. Everything's needed for quests or the hideout.</div>`}
       </div>
     </div>`;
 
   $("#scan-latest").onclick = scanLatest;
   wireGunsBar(renderScan);
+  for (const b of body.querySelectorAll("[data-sellto]")) b.onclick = () => { stash.sellTo = stash.sellTo === b.dataset.sellto ? null : b.dataset.sellto; renderScan(); };
   for (const b of body.querySelectorAll(".scan-box")) b.onclick = () => { stash.selected = Number(b.dataset.n); renderScan(); };
   wireScanDetail(sel);
 }
@@ -1839,12 +1979,12 @@ function scanDetail(i) {
 function wireScanDetail(sel) {
   if (!sel) return;
   const setFix = (id) => {
-    stash.fixes[scanFixKey(sel.label)] = id;
+    stash.fixes[scanFixKey(sel)] = id;
     store.set("scanFixes", stash.fixes);
     renderScan();
   };
   for (const b of document.querySelectorAll("[data-fix]")) b.onclick = () => setFix(b.dataset.fix);
-  $("#scan-unfix")?.addEventListener("click", () => { delete stash.fixes[scanFixKey(sel.label)]; store.set("scanFixes", stash.fixes); renderScan(); });
+  $("#scan-unfix")?.addEventListener("click", () => { delete stash.fixes[scanFixKey(sel)]; delete stash.fixes[labelKey(sel.label)]; store.set("scanFixes", stash.fixes); renderScan(); });
   const input = $("#scan-fix-search");
   input.oninput = () => {
     $("#scan-fix-results").innerHTML = searchItems(input.value).slice(0, 8)
@@ -1875,7 +2015,7 @@ function renderStashCheck() {
     </div>
     ${gunsBar()}
     <div class="hint">Hover an item in your stash, read its name, and type a few letters here. <b>Keep</b> = your active quests or next hideout upgrade need it.
-      <b>Valuable</b> = worth ${rub(VALUABLE_PER_SLOT)}+ per slot. Items marked <i>found in raid</i> must be ones you brought out of a raid yourself.</div>
+      <b>Hold</b> = you'd struggle to get another. <b>Meta</b> = one of the best parts for a gun. <b>Valuable</b> = worth ${rub(VALUABLE_PER_SLOT)}+ per slot. Items marked <i>found in raid</i> must be ones you brought out of a raid yourself.</div>
     <div id="stash-results">${stash.query.trim().length < 2 ? "" : results.map((i) => itemCard(i)).join("") || `<div class="muted">No items match “${esc(stash.query)}”.</div>`}</div>`;
   const input = $("#stash-search");
   input.focus();
@@ -1957,7 +2097,16 @@ function renderKeepList() {
 
 function renderHideoutLevels() {
   const d = stash.data;
+  const people = (d.traders ?? []).map((t, n) => ({ ...t, n })).filter((t) => t.levels.length === 4);
   $("#stash-body").innerHTML = `
+    <div class="section-title">My level and traders</div>
+    <div class="hint">These decide what you can buy back and where you can sell. Set your level and the trader levels follow; change one if you're not there yet.</div>
+    <div class="hideout-grid">
+      <label class="hideout-cell"><span><b>My level</b></span><input id="me-level" class="search level" type="number" min="1" max="79" value="${stash.me.level ? myLevel() : ""}" placeholder="${levelFloor()}+" /></label>
+      ${people.map((t) => `<label class="hideout-cell"><span class="with-face">${t.image ? `<img class="sale-icon" src="${esc(t.image)}" alt="" />` : ""}${esc(t.name)}</span><select data-loyalty="${esc(t.id)}">
+        <option value="">Auto (${loyalty(t.n) && (t.levels.filter((l) => l <= myLevel()).length || 1)})</option>${[1, 2, 3, 4].map((l) => `<option value="${l}" ${Number(stash.me.traders?.[t.id]) === l ? "selected" : ""}>Level ${l}</option>`).join("")}</select></label>`).join("")}
+    </div>
+    <div class="section-title">My hideout</div>
     <div class="hint">Tarkov doesn't log your hideout, so set each station's current level once (Hideout screen in game). The keep list then shows what your next upgrades need.</div>
     <div class="hideout-grid">${d.stations.map((s) => {
       const cur = Number(stash.hideout[s.id] ?? 0);
@@ -1965,6 +2114,10 @@ function renderHideoutLevels() {
       return `<label class="hideout-cell"><span>${esc(s.name)}</span><select data-station="${esc(s.id)}">${Array.from({ length: max + 1 }, (_, n) =>
         `<option value="${n}" ${n === cur ? "selected" : ""}>${n === 0 ? "Not built" : `Level ${n}`}${n === max ? " (max)" : ""}</option>`).join("")}</select></label>`;
     }).join("")}</div>`;
+  $("#me-level").onchange = (e) => { stash.me.level = Math.min(79, Math.max(0, Math.round(Number(e.target.value)) || 0)) || undefined; saveMe(); renderHideoutLevels(); };
+  for (const sel of document.querySelectorAll("[data-loyalty]")) {
+    sel.onchange = () => { stash.me.traders = { ...stash.me.traders, [sel.dataset.loyalty]: Number(sel.value) || undefined }; saveMe(); };
+  }
   for (const sel of document.querySelectorAll("[data-station]")) {
     sel.onchange = () => { stash.hideout[sel.dataset.station] = Number(sel.value); store.set(hideoutKey(), stash.hideout); };
   }

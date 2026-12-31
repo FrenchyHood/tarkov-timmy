@@ -362,7 +362,9 @@ function scanScreenshot(file, { manual = false } = {}) {
       const { scanStash } = require("./scanner/stash-scan");
       const result = await scanStash(file, await getStashItems(), app.getPath("userData"));
       const found = result.ok ? result.items.filter((i) => i.id).length : 0;
-      if (!result.ok || found < 3) {
+      // Mostly unreadable means it's some other screen with a grid (selling to a trader, for one): not a scan
+      // to show, and not a screenshot to delete.
+      if (!result.ok || found < 3 || found < result.items.length * 0.6) {
         // No grid at all: not a stash screenshot, so stay quiet unless they asked. A grid but almost nothing
         // readable: say so, so it doesn't look like the scan silently did nothing.
         if (result.ok) notify("Couldn't read your stash", "The stash was visible but too few items could be read. Try again with the stash fully open and not mid-scroll.");

@@ -256,3 +256,30 @@ body.overlay #stash, body.overlay #stash-btn { display: none !important; }
 .gun-hint { flex-basis: 100%; }
 .verdict.replace { color: #9fb4c8; border: 1px dashed rgba(159,180,200,.5); text-transform: none; letter-spacing: 0; }
 .remove-player { align-self: center; opacity: .6; } .row:hover .remove-player { opacity: 1; }
+
+/* selling, supply and meta parts */
+.sales { display: flex; flex-wrap: wrap; gap: 6px; margin: 5px 0 4px; }
+.sale { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px 2px 3px; border: 1px solid var(--line); border-radius: 999px; font-size: 12.5px; color: var(--muted); }
+.sale.best { color: var(--text); font-weight: 700; border-color: #8a9099; }
+.sale.flea.best { border-color: #4fc3c7; background: rgba(79,195,199,.12); }
+.sale.locked { opacity: .6; border-style: dashed; }
+.sale-icon { width: 22px; height: 22px; flex: none; border-radius: 50%; object-fit: cover; background: #0e1013; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 800; color: var(--text); vertical-align: middle; }
+.sale-icon.flea { background: #4fc3c7; color: #06282a; }
+.sale-icon.big { width: 34px; height: 34px; font-size: 17px; }
+.scan-img .sale-icon.on-box { position: absolute; inset: auto auto 2px 2px; width: min(22px, 45%); height: auto; aspect-ratio: 1; box-shadow: 0 0 0 1px rgba(0,0,0,.7); pointer-events: none; }
+.sell-to { display: flex; align-items: center; gap: 10px; margin: 14px 0 2px; padding: 6px 8px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); }
+.sell-to.flea { border-color: #4fc3c7; }
+button.sell-to { width: 100%; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.sell-to:hover, .sell-to.on { box-shadow: 0 0 0 1px var(--text) inset; }
+.scan-box.scan-box.dim { background: rgba(10,11,13,.78); border-color: transparent; }
+.scan-box.dim .sale-icon { display: none; }
+.sell-to > span:nth-child(2) { flex: 1; min-width: 0; display: grid; }
+.sell-total { white-space: nowrap; }
+.grade { font-weight: 700; }
+.grade.easy { color: var(--pmc); } .grade.limited { color: var(--accent); } .grade.hard, .grade.never { color: var(--hazard); }
+.verdict.meta { background: rgba(255,120,200,.13); color: #ff8fd0; border: 1px solid rgba(255,120,200,.55); text-transform: none; letter-spacing: 0; }
+.scan-box.meta { border-color: rgba(255,120,200,.95); background: rgba(255,120,200,.12); }
+.legend-k.meta { border-color: #ff8fd0; }
+.search.level, .guns-bar .search.level { width: 74px; flex: none; margin: 0; padding: 5px 8px; }
+.bar-gap { width: 10px; }
+.with-face { display: inline-flex; align-items: center; gap: 8px; }
