@@ -283,3 +283,10 @@ button.sell-to { width: 100%; color: inherit; font: inherit; text-align: left; c
 .search.level, .guns-bar .search.level { width: 74px; flex: none; margin: 0; padding: 5px 8px; }
 .bar-gap { width: 10px; }
 .with-face { display: inline-flex; align-items: center; gap: 8px; }
+
+/* trash ammo */
+.verdict.trash { background: rgba(255,90,90,.14); color: var(--boss); border: 1px solid rgba(255,90,90,.55); }
+.trash-mark { position: absolute; left: 0; right: 0; top: 36%; text-align: center; font-size: clamp(8px, 1.1vw, 11px); font-weight: 800; text-transform: uppercase; color: #fff; background: rgba(200,45,45,.88); pointer-events: none; }
+.scan-box.dim .trash-mark { display: none; }
+.sell-to.trash { border-color: rgba(255,90,90,.6); }
+.sell-to.trash .sale-icon { background: #c82d2d; color: #fff; }

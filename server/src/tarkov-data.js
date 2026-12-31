@@ -221,6 +221,9 @@ export async function loadItems(mode = "regular") {
         trader: best ? { name: trader(best.trader), price: best.priceRUB } : null,
         // [trader number, ₽ price, loyalty level, task]
         buy: (i.buyFromTrader ?? []).filter((b) => traderNo.has(b.trader)).map((b) => [traderNo.get(b.trader), b.priceRUB, b.minTraderLevel ?? 1, b.taskUnlock ?? 0]).sort((a, b) => a[1] - b[1]),
+        // Rounds only: [penetration, damage, projectiles, caliber, rounds per stack]
+        round: i.properties?.propertiesType === "ItemPropertiesAmmo" && i.properties.caliber
+          ? [i.properties.penetrationPower ?? 0, i.properties.damage ?? 0, i.properties.projectileCount ?? 1, i.properties.caliber, i.properties.stackMaxSize ?? 1] : undefined,
         barter: bartersFor[i.id], // [trader number, loyalty level, task]
         craft: craftsFor[i.id], // [hideout station id, level]
         types: (i.types ?? []).filter((t) => ["barter", "keys", "ammo", "meds", "provisions", "gun", "mods", "armor", "rig", "backpack", "container", "headphones", "glasses", "helmet", "wearable", "grenade", "suppressor"].includes(t)),

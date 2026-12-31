@@ -1683,6 +1683,28 @@ function metaInfo(item) {
   };
 }
 
+// ---------- ammo ----------
+// Penetration decides whether a round is any use against armor: roughly 10 per armor class. Shotgun shells,
+// grenades and flares are left out, they don't work by penetration.
+const POOR_PEN = 20, GREAT_PEN = 40;
+const NOT_BY_PEN = new Set(["Caliber12g", "Caliber20g", "Caliber23x75", "Caliber40x46", "Caliber40mmRU", "Caliber26x75", "Caliber20x1mm"]);
+function ammoInfo(item) {
+  if (!item.round || NOT_BY_PEN.has(item.round[3])) return null;
+  const d = stash.data, [pen, damage, , caliber] = item.round;
+  // The best round of this caliber I can simply buy right now.
+  let best = null;
+  for (const r of (d.rounds ??= d.items.filter((i) => i.round))) {
+    if (r.round[3] === caliber && r.round[0] > (best?.round[0] ?? -1) && reacquire(r).grade === "easy") best = r;
+  }
+  const better = best && best.round[0] > pen ? best : null;
+  return {
+    pen, damage, better,
+    trash: pen < POOR_PEN && !!better,
+    rare: pen >= GREAT_PEN && !better && best !== item, // better than anything I can buy
+    level: pen >= GREAT_PEN ? "Great" : pen >= 30 ? "Good" : pen >= POOR_PEN ? "OK" : "Poor",
+  };
+}
+
 function setGuns(ids) {
   stash.guns = ids;
   stash.gunGear = null;
@@ -1701,7 +1723,7 @@ function gunsBar() {
     <span class="bar-gap"></span><span class="sub">My main guns:</span>${chips || `<span class="sub">none yet</span>`}
     <input id="gun-search" class="search" placeholder="Add a gun (e.g. M4A1)…" autocomplete="off" spellcheck="false" />
     <div id="gun-results" class="gun-results"></div>
-    <div class="sub gun-hint">${stash.me.level ? "" : `<b>Set your level</b> so prices and "hard to replace" match what you can buy and sell${floor > 1 ? ` (your quests say at least ${floor})` : ""}. `}Ammo, sights, magazines and suppressors for your guns, and the best parts for them, get a purple tag and stay off the sell list. So do good parts you can't easily buy back yet (two of each).</div></div>`;
+    <div class="sub gun-hint">${stash.me.level ? "" : `<b>Set your level</b> so prices and "hard to replace" match what you can buy and sell${floor > 1 ? ` (your quests say at least ${floor})` : ""}. `}Decent ammo, sights, magazines and suppressors for your guns, and the best parts for them, get a purple tag and stay off the sell list. So do good parts you can't easily buy back yet (two of each).</div></div>`;
 }
 function wireGunsBar(rerender) {
   for (const b of document.querySelectorAll("[data-ungun]")) b.onclick = () => { setGuns(stash.guns.filter((g) => g !== b.dataset.ungun)); rerender(); };
@@ -1763,19 +1785,20 @@ function itemVerdict(item) {
   }
   const slots = item.w * item.h;
   const sale = bestSale(item);
-  const perSlot = (sale?.price ?? 0) / slots;
+  const perSlot = ((sale?.price ?? 0) * (item.round?.[4] ?? 1)) / slots; // a full stack, for ammo
   const again = reacquire(item);
   const scarce = again.grade === "hard" || again.grade === "never";
   const fits = gunGear().get(item.id) ?? [];
   const meta = metaInfo(item);
   // Kept for my guns: the best parts, plus ammo, sights, magazines and the like, which stats can't rank.
+  const ammo = ammoInfo(item);
   const mainGun = stash.guns.includes(item.id);
   // A good part that isn't the best is kept only while I couldn't easily buy it back.
   const goodKeep = !mainGun && !meta.mine.length && meta.judged && meta.goodMine.length > 0 && again.grade !== "easy";
-  const forGuns = mainGun ? [item.short || item.name] : meta.mine.length ? meta.mine : goodKeep ? meta.goodMine : meta.judged ? [] : fits;
+  const forGuns = mainGun ? [item.short || item.name] : meta.mine.length ? meta.mine : goodKeep ? meta.goodMine : meta.judged || ammo?.trash ? [] : fits;
   const outclassed = fits.length && meta.judged && !meta.mine.length; // fits, but there are better parts
   // Best parts for other guns are worth a slot only if you couldn't just buy them back.
-  const holdMeta = !forGuns.length && meta.guns.length > 0 && scarce;
+  const holdMeta = !forGuns.length && scarce && (meta.guns.length > 0 || !!ammo?.rare);
   // "Needed later" means hold it if you couldn't easily get another: a found-in-raid need for something
   // valuable or scarce, or anything you can't buy right now. The rest can be used or sold.
   const market = item.flea && !item.noFlea ? item.flea : (item.trader?.price ?? 0) * 2;
@@ -1788,18 +1811,22 @@ function itemVerdict(item) {
   if (keep.length) tags.push(["keep", "Keep"]);
   if (forGuns.length) tags.push(["gun", mainGun ? "Your main gun" : `${meta.mine.length ? "Meta for" : goodKeep ? "Good for" : "For"} your ${forGuns.join(", ")}`]);
   if (holdLater) tags.push(["later", laterNeedsFir ? "Hold: needed found in raid later" : "Hold: needed later, hard to replace"]);
-  if (holdMeta) tags.push(["meta", "Hold: meta part, hard to replace"]);
+  if (ammo?.trash) tags.push(["trash", "Trash ammo"]);
+  if (ammo?.rare && forGuns.length) tags.push(["meta", "Great ammo, better than you can buy"]);
+  if (holdMeta) tags.push(["meta", ammo ? "Hold: great ammo, better than you can buy" : "Hold: meta part, hard to replace"]);
   else if (meta.guns.length && !meta.mine.length) tags.push(["replace", again.grade === "easy" ? "Meta part, easy to get again" : "Meta part, limited supply"]);
   if (replaceable) tags.push(["replace", "Needed later, easy to replace"]);
   if (perSlot >= VALUABLE_PER_SLOT) tags.push(["valuable", "Valuable"]);
-  if (!keep.length && !later.length && !forGuns.length && !holdMeta && sale && perSlot < JUNK_PER_SLOT) tags.push(["junk", "Low value"]);
+  if (!keep.length && !later.length && !forGuns.length && !holdMeta && !ammo?.trash && sale && perSlot < JUNK_PER_SLOT) tags.push(["junk", "Low value"]);
   if (!goodKeep && !meta.mine.length && meta.goodMine.length) tags.push(["replace", "Good part, easy to get again"]);
-  const partNote = goodKeep ? `Close to the best for your ${meta.goodMine.join(", ")}, and not easy to buy back at your level.`
+  const seller = ammo?.better && reacquire(ammo.better).notes[0];
+  const partNote = ammo ? `${ammo.level} ammo: penetration ${ammo.pen}, damage ${ammo.damage}.${ammo.better ? ` ${ammo.better.name} is better (penetration ${ammo.better.round[0]}): ${seller}.` : ""}${ammo.pen < POOR_PEN ? " Armor stops it, so it's only for unarmored targets." : ""}`
+    : goodKeep ? `Close to the best for your ${meta.goodMine.join(", ")}, and not easy to buy back at your level.`
     : meta.guns.length ? `Among the best parts for ${meta.guns.slice(0, 5).join(", ")}${meta.guns.length > 5 ? ` and ${meta.guns.length - 5} more guns` : ""}.`
     : outclassed ? `Fits your ${fits.join(", ")}, but better parts exist.`
     : item.types?.includes("suppressor") ? `${fits.length ? `Fits your ${fits.join(", ")}. ` : ""}Suppressors aren't ranked, since you fit one to be quiet.`
     : meta.judged ? "Not among the best parts for any gun." : null;
-  return { keep, later, forGuns, goodKeep, holdLater, holdMeta, replaceable, replaceNote, partNote, tags, sale, again, perSlot, slots };
+  return { keep, later, forGuns, goodKeep, ammo, holdLater, holdMeta, replaceable, replaceNote, partNote, tags, sale, again, perSlot, slots };
 }
 
 function itemCard(item, extra = "") {
@@ -1814,7 +1841,7 @@ function itemCard(item, extra = "") {
       <div class="item-sub"><span class="grade ${v.again.grade}">${GRADE[v.again.grade]}</span> ${esc(v.again.notes.join(" · "))}</div>
       ${v.partNote ? `<div class="item-sub">${esc(v.partNote)}</div>` : ""}
       ${item.types?.includes("gun") ? `<div class="item-sub">Prices are for the plain gun. Attachments are worth extra, so check them before selling.</div>` : ""}
-      <div class="item-sub">${v.slots} slot${v.slots > 1 ? "s" : ""}${v.perSlot ? ` · ${rub(v.perSlot)}/slot` : ""}
+      <div class="item-sub">${v.slots} slot${v.slots > 1 ? "s" : ""}${v.perSlot ? ` · ${rub(v.perSlot)}${item.round ? ` for a full stack of ${item.round[4]}` : "/slot"}` : ""}
         ${item.wiki ? ` · <a href="${esc(item.wiki)}" target="_blank" rel="noopener">wiki</a>` : ""}</div>
       ${list(v.keep, "keep")}${list(v.later, "later", 2)}${v.replaceNote ? `<div class="item-sub">Fine to use or sell now: ${esc(v.replaceNote)}.</div>` : ""}
     </div>
@@ -1870,6 +1897,7 @@ function savedFix(it) {
   return item && (item.types?.includes("gun") ? it.bw >= 2 : item.w * item.h === it.bw * it.bh) ? id : undefined;
 }
 
+const TRASH = "trash-ammo"; // pseudo buyer: highlights the trash ammo in the picture
 const KEEP_COPIES = 2; // of a good (not best) part; colour versions count as the same part
 const partFamily = (item) => item.name.replace(/\s*\([^)]*\)\s*$/, "");
 
@@ -1924,14 +1952,16 @@ function renderScan() {
     g.items.set(i.item.id, e);
     sell.set(b.where, g);
   }
-  if (!sell.has(stash.sellTo)) stash.sellTo = null;
+  const isTrash = (i) => i.v?.ammo?.trash && i.kind === "sell";
+  const trash = known.filter(isTrash);
+  if (!sell.has(stash.sellTo) && !(stash.sellTo === TRASH && trash.length)) stash.sellTo = null;
   const sel = items[stash.selected] ?? null;
   const { cols, rows } = s.grid;
 
   body.innerHTML = `
     <div class="scan-head">
       <div class="scan-chips">
-        <span class="verdict keep">${count("keep")} keep</span>${stash.guns.length ? `<span class="verdict gun">${count("gun")} for your guns</span>` : ""}<span class="verdict later">${count("later")} hold for later</span>${count("meta") ? `<span class="verdict meta">${count("meta")} rare meta parts</span>` : ""}
+        <span class="verdict keep">${count("keep")} keep</span>${stash.guns.length ? `<span class="verdict gun">${count("gun")} for your guns</span>` : ""}<span class="verdict later">${count("later")} hold for later</span>${count("meta") ? `<span class="verdict meta">${count("meta")} rare parts & ammo</span>` : ""}
         <span class="verdict valuable">${count("valuable")} valuable</span><span class="verdict junk">${count("sell")} safe to sell</span>
         ${items.filter((i) => i.unsure).length ? `<span class="verdict unsure">${items.filter((i) => i.unsure).length} unsure</span>` : ""}
         <span class="sub">· ${known.length} items worth ~${rub(total)} · scanned ${new Date(s.at).toLocaleTimeString()}</span>
@@ -1947,18 +1977,19 @@ function renderScan() {
             // Newer app versions measure each item on screen (a modded gun is bigger than its plain size).
             const w = Math.min(i.bw ?? i.item?.w ?? 1, i.col + 1), h = Math.min(i.bh ?? i.item?.h ?? 1, rows - i.row);
             const sells = (i.kind === "sell" || i.kind === "valuable") && i.v.sale;
-            const dim = stash.sellTo && !(sells && sells.where === stash.sellTo);
+            const dim = stash.sellTo && !(stash.sellTo === TRASH ? isTrash(i) : sells && sells.where === stash.sellTo);
             return `<button class="scan-box ${i.kind}${dim ? " dim" : ""}${i.unsure ? " unsure" : ""}${n === stash.selected ? " sel" : ""}" data-n="${n}"
               style="left:${((i.col + 1 - w) / cols) * 100}%;top:${(i.row / rows) * 100}%;width:${(w / cols) * 100}%;height:${(h / rows) * 100}%"
-              title="${esc(i.item?.name ?? `Unrecognised: ${i.label}`)}${sells ? ` · sell to ${esc(sells.where)} ${rub(sells.price)}` : ""}">${sells ? saleIcon(sells, "on-box") : ""}</button>`;
+              title="${esc(i.item?.name ?? `Unrecognised: ${i.label}`)}${sells ? ` · sell to ${esc(sells.where)} ${rub(sells.price)}` : ""}">${sells ? saleIcon(sells, "on-box") : ""}${isTrash(i) ? `<span class="trash-mark">trash</span>` : ""}</button>`;
           }).join("")}
         </div>
-        <div class="sub" style="margin-top:6px">Click an item for details. Outline: <span class="legend-k keep">keep</span> <span class="legend-k gun">for your guns</span> <span class="legend-k later">hold for later</span> <span class="legend-k meta">rare meta part</span>
+        <div class="sub" style="margin-top:6px">Click an item for details. Outline: <span class="legend-k keep">keep</span> <span class="legend-k gun">for your guns</span> <span class="legend-k later">hold for later</span> <span class="legend-k meta">rare part or ammo</span>
           <span class="legend-k valuable">valuable</span> <span class="legend-k sell">safe to sell</span> <span class="legend-k unsure">unsure</span><br/>The small picture on an item is who to sell it to: a trader, or <span class="sale-icon flea">F</span> for the flea.</div>
       </div>
       <div class="scan-side">
         ${sel ? scanDetail(sel) : `<div class="hint">Click an item in the picture to see why, or to fix it if it's wrong.</div>`}
         <div class="section-title">Sell list</div>
+        ${trash.length ? `<button class="sell-to trash${stash.sellTo === TRASH ? " on" : ""}" data-sellto="${TRASH}" title="Show only these in the picture"><span class="sale-icon big">✕</span><span><b>Trash ammo</b><span class="sub">${esc([...new Set(trash.map((i) => i.item.name))].join(", "))}</span></span><b class="sell-total">${trash.length} stack${trash.length > 1 ? "s" : ""}</b></button>` : ""}
         ${sell.size > 1 ? `<div class="sub">Click a trader or the flea to see just their items in the picture.</div>` : ""}
         ${stash.me.level ? "" : `<div class="hint warn">Set your level above. Until then this assumes level ${myLevel()}, so the flea may look closed.</div>`}
         ${[...sell].sort((a, b) => b[1].total - a[1].total).map(([where, g]) => `
